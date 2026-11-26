@@ -1,11 +1,28 @@
-//! Shared application state and the command handler behind the pipe.
+//! Shared application state: the run of one translate/proofread command, the
+//! engine, and the command handler behind the pipe.
 
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use nirukta_core::{ConfigStore, Event, Mode, Phase, Section};
+use nirukta_core::config::EngineConfig;
+use nirukta_core::platform::CancelToken;
+use nirukta_core::platform::TranslationEngine;
+use nirukta_core::{AnswerEvent, Config, ConfigStore, ErrorKind, Event, Input, Mode, Phase, Request, Section};
+use nirukta_engine_gemini::{GeminiEngine, default_usage_path};
+use nirukta_platform_win::{Clipboard, HotkeyStatus, Ui, WinSelectionReader, foreground_window, paste_back};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
+
+/// Windows-side pieces; absent in unit tests that only exercise the state.
+pub struct Services {
+    pub ui: Arc<Ui>,
+    pub clipboard: Clipboard,
+}
 
 /// What the commands of the running instance have done so far.
 #[derive(Default)]
@@ -14,12 +31,35 @@ struct Run {
     last_command: Option<Mode>,
     last_text: Option<String>,
     sections: Vec<Section>,
+    last_error: Option<ErrorKind>,
+    error_detail: Option<String>,
+    /// Foreground window when the hotkey fired (raw handle value).
+    foreground_at_hotkey: isize,
+    selection_ms: Option<u64>,
+    /// Hotkey to the complete answer.
+    shown_ms: Option<u64>,
+    /// Hotkey to the first streamed text.
+    first_delta_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct EngineSlot {
+    cfg: Option<EngineConfig>,
+    engine: Option<Arc<GeminiEngine>>,
+    error: Option<String>,
 }
 
 pub struct Shared {
     store: Arc<Mutex<ConfigStore>>,
     run: Mutex<Run>,
     quit: Notify,
+    services: Option<Services>,
+    runtime: Option<Handle>,
+    engine: Mutex<EngineSlot>,
+    usage_path: Option<PathBuf>,
+    hotkeys: Mutex<Vec<HotkeyStatus>>,
+    generation: AtomicU64,
+    cancel: Mutex<CancelToken>,
 }
 
 #[derive(Deserialize)]
@@ -27,9 +67,29 @@ struct Command {
     cmd: String,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn kind_name(kind: ErrorKind) -> Value {
+    serde_json::to_value(kind).unwrap_or(Value::Null)
+}
+
 impl Shared {
-    pub fn new(store: Arc<Mutex<ConfigStore>>) -> Arc<Shared> {
-        Arc::new(Shared { store, run: Mutex::default(), quit: Notify::new() })
+    /// `usage_path`: where the engine keeps its counters (`None` = the default location).
+    pub fn new(store: Arc<Mutex<ConfigStore>>, services: Option<Services>, usage_path: Option<PathBuf>) -> Arc<Shared> {
+        Arc::new(Shared {
+            store,
+            run: Mutex::default(),
+            quit: Notify::new(),
+            services,
+            runtime: Handle::try_current().ok(),
+            engine: Mutex::default(),
+            usage_path,
+            hotkeys: Mutex::default(),
+            generation: AtomicU64::new(0),
+            cancel: Mutex::default(),
+        })
     }
 
     pub fn request_quit(&self) {
@@ -40,8 +100,271 @@ impl Shared {
         self.quit.notified().await;
     }
 
+    pub fn shutdown(&self) {
+        lock(&self.cancel).cancel();
+        if let Some(s) = &self.services {
+            s.ui.shutdown();
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        lock(&self.store).path().to_path_buf()
+    }
+
+    /// Re-reads the config file now (tray "Reload") and applies it.
+    pub fn reload_config(&self) {
+        let result = lock(&self.store).reload().cloned();
+        match result {
+            Ok(cfg) => self.apply_config(&cfg),
+            Err(e) => tracing::warn!("config rejected, keeping the last good one: {e}"),
+        }
+    }
+
+    /// Applies a (re)loaded config: popup look, hotkeys, engine.
+    pub fn apply_config(&self, cfg: &Config) {
+        let Some(services) = &self.services else { return };
+        services.ui.set_popup_config(&cfg.popup);
+        match cfg.hotkeys() {
+            Ok(keys) => {
+                let statuses = services.ui.register_hotkeys(&keys);
+                for s in &statuses {
+                    match &s.error {
+                        None => tracing::info!(mode = ?s.mode, hotkey = %s.hotkey, "hotkey registered"),
+                        Some(e) => tracing::warn!(mode = ?s.mode, hotkey = %s.hotkey, "hotkey not registered: {e}"),
+                    }
+                }
+                *lock(&self.hotkeys) = statuses;
+            }
+            Err(e) => tracing::warn!("hotkeys not registered: {e}"),
+        }
+        if let Err(e) = self.ensure_engine(&cfg.engine) {
+            tracing::warn!("engine unavailable: {e}");
+        }
+    }
+
+    /// The engine for `cfg`, rebuilt when the engine settings changed.
+    fn ensure_engine(&self, cfg: &EngineConfig) -> Result<Arc<GeminiEngine>, String> {
+        let mut slot = lock(&self.engine);
+        if slot.cfg.as_ref() == Some(cfg) {
+            return slot.engine.clone().ok_or_else(|| slot.error.clone().unwrap_or_default());
+        }
+        let usage = self.usage_path.clone().or_else(default_usage_path);
+        slot.cfg = Some(cfg.clone());
+        match GeminiEngine::new(cfg, usage) {
+            Ok(engine) => {
+                tracing::info!(keys = engine.key_count(), endpoint = %cfg.endpoint, "engine ready");
+                let engine = Arc::new(engine);
+                slot.engine = Some(engine.clone());
+                slot.error = None;
+                Ok(engine)
+            }
+            Err(e) => {
+                slot.engine = None;
+                slot.error = Some(e.to_string());
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation
+    }
+
+    /// Starts a run (hotkey or pipe command); returns the phase right after the start.
+    pub fn start(self: &Arc<Self>, mode: Mode, foreground: isize) -> Phase {
+        let started = Instant::now();
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = CancelToken::default();
+        {
+            let mut current = lock(&self.cancel);
+            current.cancel();
+            *current = token.clone();
+        }
+        if let Some(s) = &self.services {
+            s.ui.hide();
+        }
+        let phase = {
+            let mut run = lock(&self.run);
+            *run = Run {
+                phase: run.phase.on(Event::Command(mode)),
+                last_command: Some(mode),
+                foreground_at_hotkey: foreground,
+                ..Run::default()
+            };
+            run.phase
+        };
+        tracing::info!(?mode, foreground, "command received");
+        // The region capture arrives in a later step: the mode and phase are all it sets for now.
+        if mode != Mode::Region
+            && self.services.is_some()
+            && let Some(rt) = &self.runtime
+        {
+            rt.spawn(self.clone().work(mode, generation, token, started));
+        }
+        phase
+    }
+
+    /// Esc on the popup, or a `hide` command.
+    pub fn dismiss(&self) {
+        lock(&self.cancel).cancel();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(s) = &self.services {
+            s.ui.hide();
+        }
+        let mut run = lock(&self.run);
+        run.phase = run.phase.on(Event::Dismiss);
+    }
+
+    fn fail(&self, generation: u64, kind: ErrorKind, detail: Option<String>) {
+        if !self.is_current(generation) {
+            return;
+        }
+        if let Some(d) = &detail {
+            tracing::warn!(?kind, "run failed: {d}");
+        }
+        {
+            let mut run = lock(&self.run);
+            run.phase = Phase::Error;
+            run.last_error = Some(kind);
+            run.error_detail = detail;
+        }
+        if let Some(s) = &self.services {
+            let mode = lock(&self.run).last_command.unwrap_or(Mode::Translate);
+            s.ui.show(mode);
+            s.ui.apply(&AnswerEvent::Error(kind));
+        }
+    }
+
+    async fn work(self: Arc<Self>, mode: Mode, generation: u64, token: CancelToken, started: Instant) {
+        let Some(services) = &self.services else { return };
+        let reader = WinSelectionReader::new(services.clipboard.clone());
+        let read_started = Instant::now();
+        let read = tokio::task::spawn_blocking(move || reader.read()).await;
+        let selection_ms = read_started.elapsed().as_millis() as u64;
+        let text = match read {
+            Ok(Ok(Some(text))) => text,
+            Ok(Ok(None)) => return self.fail(generation, ErrorKind::NoSelection, None),
+            Ok(Err(e)) => return self.fail(generation, ErrorKind::Other, Some(format!("selection: {e}"))),
+            Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("selection task: {e}"))),
+        };
+        if !self.is_current(generation) {
+            return;
+        }
+        let (target_lang, engine_cfg) = {
+            let store = lock(&self.store);
+            (store.current().language.target.clone(), store.current().engine.clone())
+        };
+        {
+            let mut run = lock(&self.run);
+            run.last_text = Some(text.clone());
+            run.selection_ms = Some(selection_ms);
+            run.phase = run.phase.on(Event::InputReady);
+        }
+        tracing::info!(selection_ms, chars = text.chars().count(), "selection read");
+        let engine = match self.ensure_engine(&engine_cfg) {
+            Ok(e) => e,
+            Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
+        };
+        services.ui.show(mode);
+        let request = Request { mode, input: Input::Text(text), target_lang, thread: vec![] };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        let pump = tokio::task::spawn_blocking(move || me.pump(rx, generation, started));
+        engine.stream(request, tx, token).await;
+        let _ = pump.await;
+    }
+
+    /// Feeds streamed events into the state and the popup.
+    fn pump(self: &Arc<Self>, rx: Receiver<AnswerEvent>, generation: u64, started: Instant) {
+        let mut seen_text = false;
+        for event in rx {
+            if !self.is_current(generation) {
+                continue;
+            }
+            if let Some(s) = &self.services {
+                s.ui.apply(&event);
+            }
+            let mut run = lock(&self.run);
+            match &event {
+                AnswerEvent::SectionStart { name } => {
+                    run.sections.push(Section { name: name.clone(), markdown: String::new() });
+                }
+                AnswerEvent::Delta(d) => {
+                    if run.sections.is_empty() {
+                        run.sections.push(Section { name: "body".into(), markdown: String::new() });
+                    }
+                    if let Some(s) = run.sections.last_mut() {
+                        s.markdown.push_str(d);
+                    }
+                }
+                AnswerEvent::SectionEnd => {}
+                AnswerEvent::Done => {
+                    run.phase = run.phase.on(Event::Done);
+                    run.shown_ms = Some(started.elapsed().as_millis() as u64);
+                    tracing::info!(shown_ms = run.shown_ms, "answer complete");
+                }
+                AnswerEvent::Error(kind) => {
+                    run.phase = run.phase.on(Event::Failed(*kind));
+                    run.last_error = Some(*kind);
+                }
+            }
+            if !seen_text && matches!(event, AnswerEvent::SectionStart { .. } | AnswerEvent::Delta(_)) {
+                seen_text = true;
+                run.phase = run.phase.on(Event::FirstDelta);
+                run.first_delta_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            drop(run);
+            if matches!(event, AnswerEvent::Done) {
+                self.schedule_auto_hide(generation);
+            }
+        }
+    }
+
+    fn schedule_auto_hide(self: &Arc<Self>, generation: u64) {
+        let secs = lock(&self.store).current().popup.auto_hide_s;
+        let (Some(rt), true) = (&self.runtime, secs > 0) else { return };
+        let me = self.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(u64::from(secs))).await;
+            if me.is_current(generation) {
+                me.dismiss();
+            }
+        });
+    }
+
+    /// Pastes the corrected text of the finished proofread into the remembered window.
+    pub async fn replace(self: &Arc<Self>) -> Value {
+        let Some(services) = &self.services else {
+            return json!({"ok": false, "error": "no desktop services"});
+        };
+        let (text, target) = {
+            let run = lock(&self.run);
+            let corrected = run
+                .sections
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("corrected"))
+                .map(|s| s.markdown.trim().to_string())
+                .filter(|t| !t.is_empty());
+            match (run.last_command, run.phase, corrected) {
+                (Some(Mode::Proofread), Phase::Shown, Some(t)) => (t, run.foreground_at_hotkey),
+                _ => return json!({"ok": false, "error": "nothing to replace: no finished proofread"}),
+            }
+        };
+        let clipboard = services.clipboard.clone();
+        let started = Instant::now();
+        let result = tokio::task::spawn_blocking(move || paste_back(&clipboard, target, &text)).await;
+        match result {
+            Ok(Ok(())) => {
+                self.dismiss();
+                json!({"ok": true, "ms": started.elapsed().as_millis() as u64})
+            }
+            Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        }
+    }
+
     /// Handles one request line; the flag tells the caller to shut down after replying.
-    pub fn handle(&self, line: &str) -> (Value, bool) {
+    pub async fn handle(self: &Arc<Self>, line: &str) -> (Value, bool) {
         let Ok(Command { cmd }) = serde_json::from_str(line) else {
             return (json!({"ok": false, "error": "expected {\"cmd\": \"...\"}"}), false);
         };
@@ -54,21 +377,60 @@ impl Shared {
                     "region" => Mode::Region,
                     _ => Mode::Proofread,
                 };
-                // Reading the selection and the engine arrive in later steps.
-                let mut run = self.run.lock().unwrap();
-                run.phase = run.phase.on(Event::Command(mode));
-                run.last_command = Some(mode);
-                tracing::info!(?mode, "command received");
-                (json!({"ok": true, "phase": run.phase}), false)
+                let phase = self.start(mode, foreground_window());
+                (json!({"ok": true, "phase": phase}), false)
+            }
+            "replace" => (self.replace().await, false),
+            "hide" => {
+                self.dismiss();
+                (json!({"ok": true}), false)
             }
             other => (json!({"ok": false, "error": format!("unknown command `{other}`")}), false),
         }
     }
 
+    fn hotkey_state(&self, cfg: &Config) -> Value {
+        let statuses = lock(&self.hotkeys);
+        let failed = statuses.iter().filter(|s| s.error.is_some()).count();
+        let status = match (statuses.len(), failed) {
+            (0, _) => "not_registered",
+            (_, 0) => "ok",
+            (n, f) if f == n => "failed",
+            _ => "partial",
+        };
+        let detail: serde_json::Map<String, Value> = statuses
+            .iter()
+            .map(|s| {
+                let name = serde_json::to_value(s.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                (name, json!(s.error.clone().unwrap_or_else(|| "ok".into())))
+            })
+            .collect();
+        json!({
+            "status": status,
+            "detail": detail,
+            "translate": cfg.hotkeys.translate,
+            "region": cfg.hotkeys.region,
+            "proofread": cfg.hotkeys.proofread,
+        })
+    }
+
     fn state(&self) -> Value {
-        let store = self.store.lock().unwrap();
+        let store = lock(&self.store);
         let cfg = store.current();
-        let run = self.run.lock().unwrap();
+        let run = lock(&self.run);
+        let rect = self.services.as_ref().and_then(|s| s.ui.rect());
+        let engine = {
+            let slot = lock(&self.engine);
+            slot.engine.as_ref().map(|e| {
+                let usage = e.usage();
+                let models: serde_json::Map<String, Value> = usage
+                    .models
+                    .iter()
+                    .map(|(m, u)| (m.clone(), json!({"requests": u.requests, "exhausted_keys": u.exhausted.len()})))
+                    .collect();
+                json!({"keys": e.key_count(), "day": usage.day, "models": models})
+            })
+        };
         json!({
             "ok": true,
             "mode": run.last_command,
@@ -76,17 +438,22 @@ impl Shared {
             "phase": run.phase,
             "last_text": run.last_text,
             "sections": run.sections,
-            "window_rect": null,
+            "popup_visible": rect.is_some(),
+            "window_rect": rect.map(|r| json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})),
+            "foreground_at_hotkey": run.foreground_at_hotkey,
+            "foreground_now": foreground_window(),
+            "selection_ms": run.selection_ms,
+            "first_delta_ms": run.first_delta_ms,
+            "shown_ms": run.shown_ms,
+            "last_error": run.last_error.map(kind_name),
+            "error_detail": run.error_detail,
+            "engine": engine,
+            "engine_error": lock(&self.engine).error.clone(),
             "config_path": store.path(),
             "config_error": store.last_error(),
             "popup_corner": cfg.popup.corner,
             "target_lang": cfg.language.target,
-            "hotkeys": {
-                "status": "not_registered",
-                "translate": cfg.hotkeys.translate,
-                "region": cfg.hotkeys.region,
-                "proofread": cfg.hotkeys.proofread,
-            },
+            "hotkeys": self.hotkey_state(cfg),
         })
     }
 }
@@ -95,17 +462,36 @@ impl Shared {
 mod tests {
     use super::*;
 
-    #[test]
-    fn commands_move_the_state_machine() {
+    fn shared() -> (tempfile::TempDir, Arc<Shared>) {
         let dir = tempfile::tempdir().unwrap();
-        let shared = Shared::new(Arc::new(Mutex::new(ConfigStore::load(dir.path().join("c.toml")))));
-        let (reply, quit) = shared.handle(r#"{"cmd":"proofread"}"#);
+        let store = Arc::new(Mutex::new(ConfigStore::load(dir.path().join("c.toml"))));
+        let shared = Shared::new(store, None, None);
+        (dir, shared)
+    }
+
+    #[tokio::test]
+    async fn commands_move_the_state_machine() {
+        let (_dir, shared) = shared();
+        let (reply, quit) = shared.handle(r#"{"cmd":"proofread"}"#).await;
         assert!(!quit);
         assert_eq!(reply["phase"], "reading");
-        let (state, _) = shared.handle(r#"{"cmd":"state"}"#);
+        let (state, _) = shared.handle(r#"{"cmd":"state"}"#).await;
         assert_eq!(state["last_command"], "proofread");
         assert_eq!(state["popup_corner"], "bottom-right");
-        assert!(shared.handle("nonsense").0["ok"] == false);
-        assert!(shared.handle(r#"{"cmd":"quit"}"#).1);
+        assert_eq!(state["hotkeys"]["status"], "not_registered");
+        assert_eq!(state["popup_visible"], false);
+        assert!(shared.handle("nonsense").await.0["ok"] == false);
+        assert!(shared.handle(r#"{"cmd":"quit"}"#).await.1);
+    }
+
+    #[tokio::test]
+    async fn hide_and_replace_without_a_run() {
+        let (_dir, shared) = shared();
+        shared.handle(r#"{"cmd":"translate"}"#).await;
+        let (reply, _) = shared.handle(r#"{"cmd":"hide"}"#).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(shared.handle(r#"{"cmd":"state"}"#).await.0["phase"], "idle");
+        let (reply, _) = shared.handle(r#"{"cmd":"replace"}"#).await;
+        assert_eq!(reply["ok"], false);
     }
 }

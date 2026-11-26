@@ -60,12 +60,14 @@ pub async fn send(name: &str, request: &str) -> io::Result<String> {
     Ok(reply.trim_end().to_string())
 }
 
-/// Accepts connections until the pipe fails.
+/// Accepts connections until the pipe fails. A spare instance is always
+/// listening, so a client never finds the pipe momentarily missing.
 pub async fn serve(mut server: NamedPipeServer, name: String, shared: Arc<Shared>) -> io::Result<()> {
+    let mut spare = ServerOptions::new().create(&name)?;
     loop {
         server.connect().await?;
-        let next = ServerOptions::new().create(&name)?;
-        let conn = std::mem::replace(&mut server, next);
+        let conn = std::mem::replace(&mut server, spare);
+        spare = ServerOptions::new().create(&name)?;
         tokio::spawn(connection(conn, shared.clone()));
     }
 }
@@ -76,7 +78,7 @@ async fn connection(pipe: NamedPipeServer, shared: Arc<Shared>) {
     if !matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
         return;
     }
-    let (reply, quit) = shared.handle(&line);
+    let (reply, quit) = shared.handle(&line).await;
     let mut out = reply.to_string();
     out.push('\n');
     let pipe = reader.get_mut();

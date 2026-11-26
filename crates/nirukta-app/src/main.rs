@@ -12,15 +12,17 @@ use std::time::Duration;
 use std::{io, thread};
 
 use anyhow::Context;
+use nirukta_core::platform::TrayAction;
 use nirukta_core::{ConfigEvent, ConfigStore, watch};
+use nirukta_platform_win::{Clipboard, Ui, UiEvent};
 use serde_json::json;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
-use crate::app::Shared;
+use crate::app::{Services, Shared};
 
-const USAGE: &str = "usage: nirukta [--config <path>] [translate|region|proofread|state|quit]";
-const COMMANDS: [&str; 5] = ["translate", "region", "proofread", "state", "quit"];
+const USAGE: &str = "usage: nirukta [--config <path>] [translate|region|proofread|replace|hide|state|quit]";
+const COMMANDS: [&str; 7] = ["translate", "region", "proofread", "replace", "hide", "state", "quit"];
 
 struct Cli {
     config: Option<PathBuf>,
@@ -89,7 +91,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     };
 
-    let config_path = match cli.config {
+    let config_path = match cli.config.clone() {
         Some(p) => p,
         None => dirs::config_dir().context("no config directory")?.join("nirukta").join("config.toml"),
     };
@@ -103,33 +105,76 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     tracing::info!("nirukta started, config {}", config_path.display());
 
-    // Hot reload: the watcher updates `store`, this thread only logs the outcome.
+    // An explicit config (tests, portable setups) keeps its engine counters beside it.
+    let usage_path = cli.config.as_ref().and_then(|p| p.parent().map(|d| d.join("usage.json")));
+
+    // The UI thread owns hotkeys, the tray icon and the popup; its events come back on a channel.
+    // `NIRUKTA_NO_DESKTOP=1` runs the command channel and state only (tests that must not touch the desktop).
+    let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
+    let services = if std::env::var_os("NIRUKTA_NO_DESKTOP").is_some() {
+        None
+    } else {
+        nirukta_platform_win::init_dpi();
+        let clipboard = Clipboard::new().context("cannot create the clipboard owner")?;
+        let ui = Arc::new(Ui::spawn(ui_tx).context("cannot start the UI thread")?);
+        Some(Services { ui, clipboard })
+    };
+    let shared = Shared::new(store.clone(), services, usage_path);
+    shared.apply_config(&store.lock().unwrap().current().clone());
+
+    let runtime = tokio::runtime::Handle::current();
+    {
+        let shared = shared.clone();
+        thread::Builder::new().name("ui-events".into()).spawn(move || {
+            for event in ui_rx {
+                match event {
+                    UiEvent::Hotkey { mode, foreground } => {
+                        shared.start(mode, foreground);
+                    }
+                    UiEvent::Replace => {
+                        let shared = shared.clone();
+                        runtime.spawn(async move {
+                            let reply = shared.replace().await;
+                            tracing::info!(%reply, "replace");
+                        });
+                    }
+                    UiEvent::Dismissed => shared.dismiss(),
+                    UiEvent::Tray(TrayAction::Quit) => shared.request_quit(),
+                    UiEvent::Tray(TrayAction::Reload) => shared.reload_config(),
+                    UiEvent::Tray(TrayAction::OpenConfig) => nirukta_platform_win::open_path(&shared.config_path()),
+                    UiEvent::Tray(TrayAction::Command(mode)) => {
+                        shared.start(mode, nirukta_platform_win::foreground_window());
+                    }
+                }
+            }
+        })?;
+    }
+
+    // Hot reload: the watcher updates `store`; this thread applies and logs the outcome.
     let (tx, rx) = mpsc::channel();
     let _watcher = watch(store.clone(), tx, Duration::from_millis(200)).context("cannot watch the config")?;
-    thread::Builder::new().name("config-log".into()).spawn(move || {
-        for event in rx {
-            match event {
-                ConfigEvent::Changed(cfg) => tracing::info!(corner = ?cfg.popup.corner, "config reloaded"),
-                ConfigEvent::Invalid(e) => tracing::warn!("config rejected, keeping the last good one: {e}"),
+    {
+        let shared = shared.clone();
+        thread::Builder::new().name("config-apply".into()).spawn(move || {
+            for event in rx {
+                match event {
+                    ConfigEvent::Changed(cfg) => {
+                        tracing::info!(corner = ?cfg.popup.corner, "config reloaded");
+                        shared.apply_config(&cfg);
+                    }
+                    ConfigEvent::Invalid(e) => tracing::warn!("config rejected, keeping the last good one: {e}"),
+                }
             }
-        }
-    })?;
+        })?;
+    }
 
-    // Thread reserved for the Win32 message loop (hotkeys, tray, popup).
-    let (ui_stop, ui_wait) = mpsc::channel::<()>();
-    let ui = thread::Builder::new().name("ui".into()).spawn(move || {
-        let _ = ui_wait.recv();
-    })?;
-
-    let shared = Shared::new(store);
     let serving = tokio::spawn(ipc::serve(server, pipe, shared.clone()));
     tokio::select! {
         () = shared.quit_requested() => tracing::info!("quit requested"),
         _ = tokio::signal::ctrl_c() => tracing::info!("interrupted"),
         res = serving => tracing::error!("command pipe stopped: {res:?}"),
     }
-    drop(ui_stop);
-    let _ = ui.join();
+    shared.shutdown();
     Ok(ExitCode::SUCCESS)
 }
 

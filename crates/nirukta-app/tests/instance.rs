@@ -36,6 +36,7 @@ impl Instance {
             .arg(&self.config)
             .args(args)
             .env("NIRUKTA_LOG_DIR", &self.logs)
+            .env("NIRUKTA_NO_DESKTOP", "1")
             .output()
             .unwrap()
     }
@@ -69,6 +70,7 @@ fn spawn(config: &Path, logs: &Path, args: &[&str]) -> Child {
         .arg(config)
         .args(args)
         .env("NIRUKTA_LOG_DIR", logs)
+        .env("NIRUKTA_NO_DESKTOP", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

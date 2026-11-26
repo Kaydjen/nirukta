@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NirukaE2E fixture</title>
+<body style="font: 22px 'Segoe UI', sans-serif; padding: 48px; max-width: 760px">
+<p id="t">Placeholder paragraph used when no text is given in the address.</p>
+<script>
+  // The test passes the paragraph as ?t=...; the whole paragraph is selected on load.
+  const given = new URLSearchParams(location.search).get('t');
+  if (given) document.getElementById('t').textContent = given;
+  function pick() {
+    window.focus();
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById('t'));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  pick();
+  addEventListener('load', pick);
+  setTimeout(pick, 400);
+</script>

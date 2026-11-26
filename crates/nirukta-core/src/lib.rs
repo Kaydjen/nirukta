@@ -9,7 +9,7 @@ pub mod state;
 pub mod store;
 
 pub use config::{Config, ConfigError};
-pub use domain::{AnswerEvent, ErrorKind, Input, Mode, Request, Section, Turn};
+pub use domain::{AnswerEvent, ErrorKind, Input, Mode, Request, Section, TextKind, Turn, classify};
 pub use hotkey::{Hotkey, HotkeyError, Key, Modifiers};
 pub use state::{Event, Phase};
 pub use store::{ConfigEvent, ConfigStore, ConfigWatcher, watch};

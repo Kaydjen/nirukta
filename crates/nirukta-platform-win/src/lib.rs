@@ -1,8 +1,10 @@
 //! Windows implementations of the platform traits: clipboard, synthesized
 //! input, selection reading, paste-back, hotkeys, tray icon and the popup.
 
+pub mod capture;
 pub mod clipboard;
 pub mod input;
+mod overlay;
 pub mod placement;
 mod popup;
 pub mod selection;
@@ -14,7 +16,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{HSTRING, PCWSTR, w};
 
+pub use capture::WinSnapshot;
 pub use clipboard::{Clipboard, Snapshot};
+pub use overlay::WinRegionCapturer;
 pub use selection::{WinKeySender, WinSelectionReader, paste_back};
 pub use ui::{HotkeyStatus, Ui, UiEvent};
 

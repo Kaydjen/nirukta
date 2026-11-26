@@ -14,13 +14,19 @@ use std::time::{Duration, Instant};
 use nirukta_mock::{MockServer, Script};
 use nirukta_platform_win::clipboard::{Clipboard, Snapshot};
 use nirukta_platform_win::foreground_window;
-use nirukta_platform_win::input::{self, VK_CONTROL, VK_F24, VK_MENU, VK_SHIFT};
+use nirukta_core::platform::{Rect, ScreenSnapshot};
+use nirukta_platform_win::WinSnapshot;
+use nirukta_platform_win::input::{self, VK_CONTROL, VK_ESCAPE, VK_F24, VK_MENU, VK_SHIFT};
 use serde_json::{Value, json};
 use windows::ApplicationModel::DataTransfer::{Clipboard as WinClipboard, ClipboardHistoryItemsResultStatus};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, GetDC, GetPixel,
-    HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+    FillRect, GetDC, GetPixel, HGDIOBJ, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
@@ -28,7 +34,8 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, GetForegroundWindow,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, PostQuitMessage,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, IsIconic, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
     RegisterClassExW, SW_RESTORE, SW_SHOWNOACTIVATE, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
     WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -634,9 +641,267 @@ fn d_region_hotkey_sets_mode() {
     let app = App::start(None);
     let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_d_{}.txt", nonce()), "region test");
     press_hotkey(KEY_8);
-    let state = app.wait_for("region mode", 10, |s| s["mode"] == "region");
+    let state = app.wait_for("overlay shown", 10, |s| s["overlay_ms"].is_number());
+    assert_eq!(state["mode"], "region");
     assert_eq!(state["phase"], "reading");
     assert_eq!(state["foreground_at_hotkey"].as_i64(), Some(raw(notepad.hwnd)));
-    assert_eq!(foreground_window() as i64, raw(notepad.hwnd));
+    sleep(Duration::from_millis(200));
+    cancel_overlay(&app);
+    assert_eq!(foreground_window() as i64, raw(notepad.hwnd), "focus returns to the window used before the hotkey");
     assert_eq!(notepad.text(), "region test");
+}
+
+// ---------------------------------------------------------------- region tests
+
+/// A topmost window painted with a fixed pattern (colour stripes above, a
+/// checkerboard below, no text) at a known physical rectangle.
+struct Pattern {
+    hwnd: HWND,
+    rect: Rect,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+unsafe extern "system" fn pattern_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: standard paint handling on the window's own thread.
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                const COLOURS: [u32; 8] = [0x2030e0, 0x20b0f0, 0x30c060, 0xd0a020, 0xc04080, 0x808080, 0x10e0e0, 0xe0e0e0];
+                let half = client.bottom / 2;
+                let mut x = 0;
+                let mut i = 0usize;
+                while x < client.right {
+                    let brush = CreateSolidBrush(COLORREF(COLOURS[i % COLOURS.len()]));
+                    let r = RECT { left: x, top: 0, right: (x + 37).min(client.right), bottom: half };
+                    FillRect(hdc, &r, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                    x += 37;
+                    i += 1;
+                }
+                let (dark, light) = (CreateSolidBrush(COLORREF(0x101010)), CreateSolidBrush(COLORREF(0xf0f0f0)));
+                let (mut cy, mut row) = (half, 0);
+                while cy < client.bottom {
+                    let (mut cx, mut col) = (0, 0);
+                    while cx < client.right {
+                        let r = RECT { left: cx, top: cy, right: (cx + 7).min(client.right), bottom: (cy + 7).min(client.bottom) };
+                        FillRect(hdc, &r, if (row + col) % 2 == 0 { dark } else { light });
+                        cx += 7;
+                        col += 1;
+                    }
+                    cy += 7;
+                    row += 1;
+                }
+                let _ = DeleteObject(HGDIOBJ(dark.0));
+                let _ = DeleteObject(HGDIOBJ(light.0));
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+impl Pattern {
+    fn open(rect: Rect) -> Pattern {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a window and its message loop on this thread.
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap().into();
+                let class = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(pattern_proc),
+                    hInstance: instance,
+                    lpszClassName: w!("NirukaPattern"),
+                    ..Default::default()
+                };
+                RegisterClassExW(&class);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("NirukaPattern"),
+                    w!("pattern"),
+                    WS_POPUP,
+                    rect.x,
+                    rect.y,
+                    rect.w as i32,
+                    rect.h as i32,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .expect("cannot create the pattern window");
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                tx.send(hwnd.0 as isize).unwrap();
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        let hwnd = HWND(rx.recv_timeout(Duration::from_secs(5)).expect("pattern window") as *mut _);
+        sleep(Duration::from_millis(400));
+        Pattern { hwnd, rect, thread: Some(thread) }
+    }
+}
+
+impl Drop for Pattern {
+    fn drop(&mut self) {
+        close_window(self.hwnd);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Sends one absolute mouse move to the physical pixel `(x, y)`.
+fn mouse_to(x: i32, y: i32) {
+    // SAFETY: plain metric queries.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let norm = |v: i32, origin: i32, size: i32| (((v - origin) as i64 * 65536 + size as i64 - 1) / size as i64) as i32;
+    mouse_event(norm(x, vx, vw), norm(y, vy, vh), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+    sleep(Duration::from_millis(12));
+}
+
+fn mouse_event(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    // SAFETY: one fully initialized INPUT and its real size.
+    unsafe {
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn mouse_button(down: bool) {
+    mouse_event(0, 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
+    sleep(Duration::from_millis(30));
+}
+
+/// Esc on the overlay; waits until the app is idle again.
+fn cancel_overlay(app: &App) {
+    input::key(VK_ESCAPE, false);
+    sleep(Duration::from_millis(30));
+    input::key(VK_ESCAPE, true);
+    app.wait_for("idle after Esc", 5, |s| s["phase"] == "idle");
+    sleep(Duration::from_millis(250));
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn e_region_drag() {
+    preflight();
+    let app = App::start(None);
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_e_{}.txt", nonce()), "region drag");
+    let pattern = Pattern::open(Rect { x: 200, y: 160, w: 640, h: 420 });
+    let before = foreground_window();
+    assert_eq!(before as i64, raw(notepad.hwnd), "Notepad must be in front before the hotkey");
+
+    // The overlay opens on the monitor under the cursor: put the cursor over the pattern.
+    mouse_to(pattern.rect.x + 320, pattern.rect.y + 40);
+    sleep(Duration::from_millis(100));
+    let reference = WinSnapshot::capture_cursor_monitor().expect("reference capture");
+    let origin = reference.screen_rect();
+
+    let t0 = press_hotkey(KEY_8);
+    let state = app.wait_for("overlay shown", 10, |s| s["overlay_ms"].is_number());
+    println!(
+        "[region] hotkey->overlay observed {} ms (app: overlay {} ms, capture {} ms)",
+        t0.elapsed().as_millis(),
+        state["overlay_ms"],
+        state["capture_ms"]
+    );
+    assert_eq!(state["phase"], "reading");
+    assert_eq!(state["foreground_at_hotkey"].as_i64(), Some(raw(notepad.hwnd)));
+    sleep(Duration::from_millis(250));
+
+    // A real drag: press, wander through several points, release.
+    let (x0, y0) = (pattern.rect.x + 57, pattern.rect.y + 43);
+    let (x1, y1) = (pattern.rect.x + 57 + 301, pattern.rect.y + 43 + 187);
+    mouse_to(x0, y0);
+    mouse_button(true);
+    for step in 1..=10 {
+        mouse_to(x0 + (x1 - x0) * step / 10, y0 + (y1 - y0) * step / 10);
+    }
+    mouse_to(x1 + 20, y1 + 15);
+    mouse_to(x1, y1);
+    sleep(Duration::from_millis(50));
+    mouse_button(false);
+
+    let state = app.wait_for("phase shown", 30, |s| matches!(s["phase"].as_str(), Some("shown" | "error")));
+    assert_eq!(state["phase"], "shown", "region run failed: {state:#}\n{}", app.log_tail());
+    assert_eq!(state["mode"], "region");
+    let r = &state["region_rect"];
+    let (rx, ry, rw, rh) = (r["x"].as_i64().unwrap(), r["y"].as_i64().unwrap(), r["w"].as_i64().unwrap(), r["h"].as_i64().unwrap());
+    let near = |a: i64, b: i32| (a - i64::from(b)).abs() <= 1;
+    assert!(near(rw, x1 - x0) && near(rh, y1 - y0), "reported size {rw}x{rh}, dragged {}x{}", x1 - x0, y1 - y0);
+    assert!(near(rx, x0) && near(ry, y0), "reported origin {rx},{ry}, dragged {x0},{y0}");
+    assert_eq!(state["png_width"].as_i64(), Some(rw));
+    assert_eq!(state["png_height"].as_i64(), Some(rh));
+
+    let requests = app._mock.requests();
+    assert_eq!(requests.len(), 1, "exactly one request: {requests:#?}");
+    let req = &requests[0];
+    assert_eq!(req.mode, "region");
+    let image = req.image.as_ref().expect("the request carries an image");
+    assert_eq!((i64::from(image.width), i64::from(image.height)), (rw, rh), "PNG size must equal the reported rect");
+
+    // Same encoder on the reference pixels: equal bytes mean equal RGBA pixels.
+    let local = Rect { x: rx as i32 - origin.x, y: ry as i32 - origin.y, w: rw as u32, h: rh as u32 };
+    let expected = reference.crop_png(local).expect("reference crop");
+    assert_eq!(image.sha256, sha_hex(&expected), "PNG pixels differ from the reference crop of {local:?}");
+
+    app.wait_for("popup visible", 5, |s| s["popup_visible"] == true);
+    assert_eq!(foreground_window(), before, "focus must return to the window used before the hotkey");
+    assert_eq!(app.state()["foreground_now"].as_i64(), Some(raw(notepad.hwnd)));
+    println!(
+        "[region] rect {rx},{ry} {rw}x{rh}; png {} bytes; overlay {} ms, capture {} ms; shown {} ms",
+        state["png_bytes"], state["overlay_ms"], state["capture_ms"], state["shown_ms"]
+    );
+    assert_eq!(app.cli("hide")["ok"], true);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn f_region_esc_cancels() {
+    preflight();
+    let app = App::start(None);
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_f_{}.txt", nonce()), "region esc");
+    let before = foreground_window();
+    assert_eq!(before as i64, raw(notepad.hwnd));
+    press_hotkey(KEY_8);
+    app.wait_for("overlay shown", 10, |s| s["overlay_ms"].is_number());
+    sleep(Duration::from_millis(250));
+    cancel_overlay(&app);
+    sleep(Duration::from_millis(500));
+    assert!(app._mock.requests().is_empty(), "a cancelled region must not reach the engine");
+    let state = app.state();
+    assert_eq!(state["phase"], "idle");
+    assert_eq!(state["popup_visible"], false);
+    assert!(state["region_rect"].is_null());
+    assert_eq!(foreground_window(), before, "focus must return to the window used before the hotkey");
+    assert_eq!(notepad.text(), "region esc");
 }

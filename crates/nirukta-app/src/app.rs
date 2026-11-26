@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nirukta_core::config::EngineConfig;
-use nirukta_core::platform::CancelToken;
-use nirukta_core::platform::TranslationEngine;
+use nirukta_core::platform::{CancelToken, Rect, ScreenSnapshot, TranslationEngine};
 use nirukta_core::{AnswerEvent, Config, ConfigStore, ErrorKind, Event, Input, Mode, Phase, Request, Section};
 use nirukta_engine_gemini::{GeminiEngine, default_usage_path};
-use nirukta_platform_win::{Clipboard, HotkeyStatus, Ui, WinSelectionReader, foreground_window, paste_back};
+use nirukta_platform_win::{
+    Clipboard, HotkeyStatus, Ui, WinRegionCapturer, WinSelectionReader, WinSnapshot, foreground_window, paste_back,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -40,7 +41,18 @@ struct Run {
     shown_ms: Option<u64>,
     /// Hotkey to the first streamed text.
     first_delta_ms: Option<u64>,
+    /// Picked region in physical screen pixels.
+    region_rect: Option<Rect>,
+    png_size: Option<(u32, u32)>,
+    png_bytes: Option<usize>,
+    /// Hotkey to the overlay painted on screen.
+    overlay_ms: Option<u64>,
+    /// Duration of the screen grab itself.
+    capture_ms: Option<u64>,
 }
+
+/// Regions smaller than this (either side) cannot hold readable text.
+const MIN_REGION_PX: u32 = 8;
 
 #[derive(Default)]
 struct EngineSlot {
@@ -65,6 +77,8 @@ pub struct Shared {
 #[derive(Deserialize)]
 struct Command {
     cmd: String,
+    /// `region` only: `[x, y, w, h]` in physical screen pixels, skips the overlay.
+    rect: Option<[i64; 4]>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -172,6 +186,11 @@ impl Shared {
 
     /// Starts a run (hotkey or pipe command); returns the phase right after the start.
     pub fn start(self: &Arc<Self>, mode: Mode, foreground: isize) -> Phase {
+        self.start_with(mode, foreground, None)
+    }
+
+    /// [`Shared::start`]; `region` (screen pixels) replaces the overlay in region mode.
+    pub fn start_with(self: &Arc<Self>, mode: Mode, foreground: isize, region: Option<Rect>) -> Phase {
         let started = Instant::now();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let token = CancelToken::default();
@@ -194,12 +213,14 @@ impl Shared {
             run.phase
         };
         tracing::info!(?mode, foreground, "command received");
-        // The region capture arrives in a later step: the mode and phase are all it sets for now.
-        if mode != Mode::Region
-            && self.services.is_some()
+        if self.services.is_some()
             && let Some(rt) = &self.runtime
         {
-            rt.spawn(self.clone().work(mode, generation, token, started));
+            if mode == Mode::Region {
+                rt.spawn(self.clone().work_region(generation, token, started, region));
+            } else {
+                rt.spawn(self.clone().work(mode, generation, token, started));
+            }
         }
         phase
     }
@@ -265,8 +286,95 @@ impl Shared {
             Ok(e) => e,
             Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
         };
-        services.ui.show(mode);
         let request = Request { mode, input: Input::Text(text), target_lang, thread: vec![] };
+        self.stream_answer(engine, request, generation, token, started).await;
+    }
+
+    /// Grabs the screen, lets the user pick a region (or takes `preset`), sends the PNG.
+    async fn work_region(self: Arc<Self>, generation: u64, token: CancelToken, started: Instant, preset: Option<Rect>) {
+        let me = self.clone();
+        let cancel = token.clone();
+        let picked = tokio::task::spawn_blocking(move || -> Result<Option<(Rect, Vec<u8>)>, String> {
+            let grab = Instant::now();
+            let mut capturer = WinRegionCapturer::new();
+            let snapshot = match preset {
+                Some(r) => WinSnapshot::capture_monitor_at(r.x, r.y),
+                None => WinSnapshot::capture_cursor_monitor(),
+            }
+            .map_err(|e| format!("capture: {e}"))?;
+            lock(&me.run).capture_ms = Some(grab.elapsed().as_millis() as u64);
+            let origin = snapshot.screen_rect();
+            let local = match preset {
+                Some(r) => Some(Rect { x: r.x - origin.x, y: r.y - origin.y, w: r.w, h: r.h }),
+                None => {
+                    let shown = me.clone();
+                    let mut on_shown = move || {
+                        let ms = started.elapsed().as_millis() as u64;
+                        if shown.is_current(generation) {
+                            lock(&shown.run).overlay_ms = Some(ms);
+                        }
+                    };
+                    capturer.pick_region_with(&snapshot, &cancel, &mut on_shown).map_err(|e| format!("overlay: {e}"))?
+                }
+            };
+            let Some(local) = local else { return Ok(None) };
+            let screen = Rect { x: local.x + origin.x, y: local.y + origin.y, w: local.w, h: local.h };
+            if local.w < MIN_REGION_PX || local.h < MIN_REGION_PX {
+                return Ok(Some((screen, vec![])));
+            }
+            let png = snapshot.crop_png(local).map_err(|e| format!("png: {e}"))?;
+            Ok(Some((screen, png)))
+        })
+        .await;
+        if !self.is_current(generation) {
+            return;
+        }
+        let (screen, png) = match picked {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => {
+                // Cancelled by the user: back to idle without a popup.
+                let mut run = lock(&self.run);
+                run.phase = run.phase.on(Event::Dismiss);
+                return;
+            }
+            Ok(Err(e)) => return self.fail(generation, ErrorKind::Other, Some(e)),
+            Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("region task: {e}"))),
+        };
+        lock(&self.run).region_rect = Some(screen);
+        if png.is_empty() {
+            let detail = format!("region {}x{} is too small", screen.w, screen.h);
+            return self.fail(generation, ErrorKind::UnreadableRegion, Some(detail));
+        }
+        let (target_lang, engine_cfg) = {
+            let store = lock(&self.store);
+            (store.current().language.target.clone(), store.current().engine.clone())
+        };
+        {
+            let mut run = lock(&self.run);
+            run.png_size = Some((screen.w, screen.h));
+            run.png_bytes = Some(png.len());
+            run.phase = run.phase.on(Event::InputReady);
+        }
+        tracing::info!(?screen, png_bytes = png.len(), "region captured");
+        let engine = match self.ensure_engine(&engine_cfg) {
+            Ok(e) => e,
+            Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
+        };
+        let request = Request { mode: Mode::Region, input: Input::Png(png), target_lang, thread: vec![] };
+        self.stream_answer(engine, request, generation, token, started).await;
+    }
+
+    /// Shows the popup and streams the engine's answer into it and the state.
+    async fn stream_answer(
+        self: &Arc<Self>,
+        engine: Arc<GeminiEngine>,
+        request: Request,
+        generation: u64,
+        token: CancelToken,
+        started: Instant,
+    ) {
+        let Some(services) = &self.services else { return };
+        services.ui.show(request.mode);
         let (tx, rx) = std::sync::mpsc::channel();
         let me = self.clone();
         let pump = tokio::task::spawn_blocking(move || me.pump(rx, generation, started));
@@ -365,7 +473,7 @@ impl Shared {
 
     /// Handles one request line; the flag tells the caller to shut down after replying.
     pub async fn handle(self: &Arc<Self>, line: &str) -> (Value, bool) {
-        let Ok(Command { cmd }) = serde_json::from_str(line) else {
+        let Ok(Command { cmd, rect }) = serde_json::from_str(line) else {
             return (json!({"ok": false, "error": "expected {\"cmd\": \"...\"}"}), false);
         };
         match cmd.as_str() {
@@ -377,7 +485,16 @@ impl Shared {
                     "region" => Mode::Region,
                     _ => Mode::Proofread,
                 };
-                let phase = self.start(mode, foreground_window());
+                let region = match (mode, rect) {
+                    (Mode::Region, Some([x, y, w, h])) => {
+                        match (i32::try_from(x), i32::try_from(y), u32::try_from(w), u32::try_from(h)) {
+                            (Ok(x), Ok(y), Ok(w), Ok(h)) => Some(Rect { x, y, w, h }),
+                            _ => return (json!({"ok": false, "error": "rect must be [x, y, w, h] with w and h >= 0"}), false),
+                        }
+                    }
+                    _ => None,
+                };
+                let phase = self.start_with(mode, foreground_window(), region);
                 (json!({"ok": true, "phase": phase}), false)
             }
             "replace" => (self.replace().await, false),
@@ -445,6 +562,12 @@ impl Shared {
             "selection_ms": run.selection_ms,
             "first_delta_ms": run.first_delta_ms,
             "shown_ms": run.shown_ms,
+            "region_rect": run.region_rect.map(|r| json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})),
+            "png_width": run.png_size.map(|s| s.0),
+            "png_height": run.png_size.map(|s| s.1),
+            "png_bytes": run.png_bytes,
+            "overlay_ms": run.overlay_ms,
+            "capture_ms": run.capture_ms,
             "last_error": run.last_error.map(kind_name),
             "error_detail": run.error_detail,
             "engine": engine,
@@ -482,6 +605,18 @@ mod tests {
         assert_eq!(state["popup_visible"], false);
         assert!(shared.handle("nonsense").await.0["ok"] == false);
         assert!(shared.handle(r#"{"cmd":"quit"}"#).await.1);
+    }
+
+    #[tokio::test]
+    async fn region_command_takes_an_optional_rect() {
+        let (_dir, shared) = shared();
+        let (reply, _) = shared.handle(r#"{"cmd":"region","rect":[10,20,300,100]}"#).await;
+        assert_eq!(reply["phase"], "reading");
+        let (reply, _) = shared.handle(r#"{"cmd":"region","rect":[10,20,-5,100]}"#).await;
+        assert_eq!(reply["ok"], false);
+        let (state, _) = shared.handle(r#"{"cmd":"state"}"#).await;
+        assert_eq!(state["last_command"], "region");
+        assert!(state["region_rect"].is_null());
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ pub use capture::WinSnapshot;
 pub use clipboard::{Clipboard, Snapshot};
 pub use overlay::WinRegionCapturer;
 pub use selection::{WinKeySender, WinSelectionReader, paste_back};
+pub use popup::PopupInfo;
 pub use ui::{HotkeyStatus, Ui, UiEvent};
 
 /// Makes the process per-monitor DPI aware (v2). Call before creating any window.
@@ -54,5 +55,30 @@ pub fn open_path(path: &std::path::Path) {
     // SAFETY: both strings are NUL-terminated and live through the call.
     unsafe {
         ShellExecuteW(None, w!("open"), &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// CPU time used by this process so far (milliseconds, kernel + user) and its private memory (MB).
+pub fn process_stats() -> (f64, f64) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // SAFETY: queries about the current process into locals of the right size.
+    unsafe {
+        let me = GetCurrentProcess();
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let cpu = if GetProcessTimes(me, &mut c, &mut e, &mut k, &mut u).is_ok() {
+            let ms = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 10_000.0;
+            ms(k) + ms(u)
+        } else {
+            0.0
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let mem = if GetProcessMemoryInfo(me, (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), counters.cb).is_ok() {
+            counters.PrivateUsage as f64 / 1_048_576.0
+        } else {
+            0.0
+        };
+        (cpu, mem)
     }
 }

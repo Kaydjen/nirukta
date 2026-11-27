@@ -4,5 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [dependencies]
+nirukta-core = { version = "0.1.0", path = "../nirukta-core" }
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "renderer-software",
+    "software-renderer-systemfonts",
+    "compat-1-2",
+] }
+
+[build-dependencies]
+slint-build = "1.19.1"

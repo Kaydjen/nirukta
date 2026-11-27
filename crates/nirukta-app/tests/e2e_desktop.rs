@@ -372,6 +372,11 @@ struct App {
 
 impl App {
     fn start(proofread_answer: Option<&str>) -> App {
+        Self::start_cfg(proofread_answer, "")
+    }
+
+    /// `popup_toml`: extra lines of the `[popup]` table.
+    fn start_cfg(proofread_answer: Option<&str>, popup_toml: &str) -> App {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let mock = rt.block_on(MockServer::start(0)).expect("mock server");
         let mut script = Script { chunk_delay_ms: 5, ..Script::default() };
@@ -388,7 +393,7 @@ impl App {
             &config,
             format!(
                 "[hotkeys]\ntranslate = \"Ctrl+Alt+Shift+7\"\nregion = \"Ctrl+Alt+Shift+8\"\nproofread = \"Ctrl+Alt+Shift+9\"\n\n\
-                 [engine]\nendpoint = \"{}\"\nkeys_file = '{}'\ntimeout_s = 10\n\n[log]\nlevel = \"debug\"\n",
+                 [popup]\n{popup_toml}\n\n[engine]\nendpoint = \"{}\"\nkeys_file = '{}'\ntimeout_s = 10\n\n[log]\nlevel = \"debug\"\n",
                 mock.url(),
                 keys.display()
             ),
@@ -443,7 +448,7 @@ impl App {
         let out = Command::new(BIN)
             .arg("--config")
             .arg(&self.config)
-            .arg(cmd)
+            .args(cmd.split(' '))
             .env("NIRUKTA_INSTANCE", &self.instance)
             .output()
             .ok()?;
@@ -904,4 +909,372 @@ fn f_region_esc_cancels() {
     assert!(state["region_rect"].is_null());
     assert_eq!(foreground_window(), before, "focus must return to the window used before the hotkey");
     assert_eq!(notepad.text(), "region esc");
+}
+
+// ---------------------------------------------------------------- popup tests
+
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{SetCursorPos, WindowFromPoint};
+
+/// Work area and scale factor of the monitor `hwnd` is on, asked from the system directly.
+fn work_and_scale(hwnd: HWND) -> (Rect, f32) {
+    // SAFETY: plain queries into locals.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        assert!(GetMonitorInfoW(monitor, &mut info).as_bool());
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).expect("monitor dpi");
+        let r = info.rcWork;
+        (Rect { x: r.left, y: r.top, w: (r.right - r.left) as u32, h: (r.bottom - r.top) as u32 }, dx as f32 / 96.0)
+    }
+}
+
+fn rect_of(v: &Value) -> Rect {
+    Rect { x: v["x"].as_i64().unwrap() as i32, y: v["y"].as_i64().unwrap() as i32, w: v["w"].as_u64().unwrap() as u32, h: v["h"].as_u64().unwrap() as u32 }
+}
+
+fn park_cursor() {
+    // SAFETY: moves the real cursor to the top-left corner, far from the popup corner.
+    unsafe {
+        let _ = SetCursorPos(8, 8);
+    }
+    sleep(Duration::from_millis(100));
+}
+
+fn cursor_to(x: i32, y: i32) {
+    // SAFETY: moves the real cursor.
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+}
+
+/// Selects `text` in a fresh Notepad, runs the translate hotkey and waits for the finished popup.
+fn show_translation(app: &App, text: &str, tag: &str) -> (Notepad, Value) {
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_{tag}_{}.txt", nonce()), text);
+    notepad.select_all();
+    park_cursor();
+    press_hotkey(KEY_7);
+    app.wait_for("phase shown", 40, |s| matches!(s["phase"].as_str(), Some("shown" | "error")));
+    let state = app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(300));
+    (notepad, state)
+}
+
+fn words(n: usize) -> String {
+    (0..n).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn g_popup_corner_and_fit() {
+    preflight();
+    let app = App::start(None);
+    let mut seen: Vec<(u32, u32, bool)> = vec![];
+    for (label, text) in [("short", "A short sentence, nothing more.".to_string()), ("medium", words(60)), ("long", words(900))] {
+        let (notepad, state) = show_translation(&app, &text, label);
+        let (work, scale) = work_and_scale(notepad.hwnd);
+        let popup = &state["popup"];
+        println!("[{label}] monitor scale {scale}, popup scale {}, work {work:?}", popup["scale"]);
+        assert!((popup["scale"].as_f64().unwrap() as f32 - scale).abs() < 0.01, "scale in state {} vs system {scale}", popup["scale"]);
+        let win = rect_of(&state["window_rect"]);
+        let margin = (16.0 * scale).round() as i32;
+        assert_eq!(win.x + win.w as i32, work.x + work.w as i32 - margin, "{label}: right edge at the corner minus margin: {win:?} in {work:?}");
+        assert_eq!(win.y + win.h as i32, work.y + work.h as i32 - margin, "{label}: bottom edge at the corner minus margin: {win:?} in {work:?}");
+        let card = rect_of(&popup["card_rect"]);
+        assert!(
+            card.x >= win.x && card.y >= win.y && card.x + card.w as i32 <= win.x + win.w as i32 && card.y + card.h as i32 <= win.y + win.h as i32,
+            "card {card:?} inside window {win:?}"
+        );
+        assert_eq!(card.x, win.x);
+        assert_eq!(card.w as f32, (460.0 * scale).round(), "card width = max_width");
+        let content = popup["content_height"].as_u64().unwrap() as u32;
+        let card_h = popup["card_height"].as_u64().unwrap() as u32;
+        let scrolls = popup["scrolls"].as_bool().unwrap();
+        println!("[{label}] window {win:?} card {card:?} content {content}px card_h {card_h}px scrolls {scrolls} glass {}", popup["glass"]);
+        let max_h = (520.0 * scale).round() as u32;
+        if scrolls {
+            assert!(content > card_h, "{label}: scrolls only when the content is taller than the card");
+            assert!(card_h <= max_h + 1);
+        } else {
+            assert!(content <= card_h + 1, "{label}: fits without scrolling: content {content} card {card_h}");
+        }
+        seen.push((card_h, content, scrolls));
+        assert_eq!(app.cli("hide")["ok"], true);
+        app.wait_for("popup hidden", 5, |s| s["popup_visible"] == false);
+    }
+    assert!(!seen[0].2, "short text fits");
+    assert!(seen[0].0 < seen[1].0, "the card grows with the text: {seen:?}");
+    assert!(seen[2].2, "long text scrolls: {seen:?}");
+    assert!(seen[1].0 < seen[2].0, "{seen:?}");
+}
+
+/// Mean luma and mean horizontal edge energy of a strip of a BGRA picture.
+fn strip_stats(bgra: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> (f64, f64) {
+    let luma = |x: usize, y: usize| {
+        let i = (y * width + x) * 4;
+        0.114 * f64::from(bgra[i]) + 0.587 * f64::from(bgra[i + 1]) + 0.299 * f64::from(bgra[i + 2])
+    };
+    let (mut sum, mut edge, mut n, mut ne) = (0.0, 0.0, 0usize, 0usize);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            sum += luma(x, y);
+            n += 1;
+            if x + 1 < x1 {
+                edge += (luma(x + 1, y) - luma(x, y)).abs();
+                ne += 1;
+            }
+        }
+    }
+    (sum / n as f64, edge / ne as f64)
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn h_glass_numbers() {
+    preflight();
+    let opacity = 0.6f64;
+    let app = App::start_cfg(None, &format!("opacity = {opacity}"));
+    // First run learns where the popup window lands.
+    let (notepad, state) = show_translation(&app, "Glass probe sentence, first run.", "h1");
+    let win = rect_of(&state["window_rect"]);
+    assert_eq!(app.cli("hide")["ok"], true);
+    app.wait_for("popup hidden", 5, |s| s["popup_visible"] == false);
+    notepad.select_all();
+
+    let pattern = Pattern::open(win);
+    let before = WinSnapshot::capture_rect(win).expect("capture the pattern");
+    press_hotkey(KEY_7);
+    app.wait_for("phase shown", 30, |s| s["phase"] == "shown");
+    let state = app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(500));
+    let after = WinSnapshot::capture_rect(win).expect("capture the popup");
+    let scale = state["popup"]["scale"].as_f64().unwrap();
+    let card = rect_of(&state["popup"]["card_rect"]);
+    // A text-free strip of the card: the bottom padding, inside the checkerboard half of the pattern.
+    let y1 = (card.y + card.h as i32 - win.y - (4.0 * scale) as i32) as usize;
+    let y0 = y1 - (6.0 * scale) as usize;
+    let x0 = (card.x - win.x + (30.0 * scale) as i32) as usize;
+    let x1 = (card.x - win.x + card.w as i32 - (30.0 * scale) as i32) as usize;
+    let w = win.w as usize;
+    let (raw_luma, raw_edge) = strip_stats(before.bgra(), w, x0, x1, y0, y1);
+    let (luma, edge) = strip_stats(after.bgra(), w, x0, x1, y0, y1);
+    let tint = 8.0;
+    let expected = (1.0 - opacity) * raw_luma + opacity * tint;
+    println!(
+        "[glass] raw luma {raw_luma:.1}, edge {raw_edge:.2}; popup strip luma {luma:.1} (expected {expected:.1}), edge {edge:.2} ({:.1}% of raw)",
+        100.0 * edge / raw_edge
+    );
+    assert!((luma - expected).abs() <= 6.0, "strip luma {luma:.1} vs expected {expected:.1}");
+    assert!(edge < 0.12 * raw_edge, "edge energy {edge:.2} must stay under 12% of the raw pattern {raw_edge:.2}");
+    let g = &state["popup"]["glass"];
+    println!("[glass] capture {} ms, blur {} ms, frame {} ms, show {} ms", g["capture_ms"], g["blur_ms"], g["frame_ms"], g["show_ms"]);
+    drop(pattern);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn i_click_through() {
+    preflight();
+    let app = App::start(None);
+    let (notepad, state) = show_translation(&app, "Click through probe sentence, please.", "i1");
+    let win = rect_of(&state["window_rect"]);
+    app.cli("hide");
+    app.wait_for("popup hidden", 5, |s| s["popup_visible"] == false);
+    notepad.select_all();
+    let pattern = Pattern::open(win);
+    press_hotkey(KEY_7);
+    app.wait_for("phase shown", 30, |s| s["phase"] == "shown");
+    let state = app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(300));
+    let popup = HWND(state["popup"]["hwnd"].as_i64().unwrap() as isize as *mut _);
+    let card = rect_of(&state["popup"]["card_rect"]);
+    let at = |x: i32, y: i32| {
+        // SAFETY: plain hit test.
+        unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x, y }) }
+    };
+    let transparent = [
+        (win.x + 6, win.y + 6),
+        (win.x + win.w as i32 - 6, win.y + 6),
+        (win.x + 10, card.y - 30),
+        (win.x + win.w as i32 / 2, win.y + win.h as i32 - 6),
+    ];
+    for (x, y) in transparent {
+        assert_eq!(at(x, y), pattern.hwnd, "transparent pixel ({x},{y}) must reach the window below");
+    }
+    let (cx, cy) = (card.x + card.w as i32 / 2, card.y + card.h as i32 / 2);
+    assert_eq!(at(cx, cy), popup, "the card takes the pointer");
+    println!("[click-through] transparent points hit the window below; the card at ({cx},{cy}) hits the popup");
+    assert_eq!(foreground_window() as i64, raw(notepad.hwnd), "popup never takes focus");
+    drop(pattern);
+}
+
+fn cpu_percent(app: &App, secs: u64) -> (f64, f64) {
+    let a = app.state();
+    let t = Instant::now();
+    sleep(Duration::from_secs(secs));
+    let b = app.state();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let d = b["process"]["cpu_ms"].as_f64().unwrap() - a["process"]["cpu_ms"].as_f64().unwrap();
+    (100.0 * d / ms, b["process"]["private_mb"].as_f64().unwrap())
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn j_idle_cost() {
+    preflight();
+    let app = App::start(None);
+    park_cursor();
+    let (hidden_cpu, hidden_mb) = cpu_percent(&app, 5);
+    let (notepad, _state) = show_translation(&app, "Idle cost probe sentence, please.", "j1");
+    park_cursor();
+    let (shown_cpu, shown_mb) = cpu_percent(&app, 5);
+    app.cli("hide");
+    app.wait_for("popup hidden", 5, |s| s["popup_visible"] == false);
+    let (after_cpu, after_mb) = cpu_percent(&app, 5);
+    println!(
+        "[idle] hidden {hidden_cpu:.2}% / {hidden_mb:.1} MB; shown idle {shown_cpu:.2}% / {shown_mb:.1} MB; hidden again {after_cpu:.2}% / {after_mb:.1} MB"
+    );
+    assert!(hidden_cpu < 1.0 && shown_cpu < 1.0 && after_cpu < 1.0, "idle CPU {hidden_cpu:.2} / {shown_cpu:.2} / {after_cpu:.2}");
+    drop(notepad);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn k_reveal() {
+    preflight();
+    let app = App::start(None);
+    let (_notepad, state) = show_translation(&app, "Reveal probe sentence, please.", "k1");
+    let scale = state["popup"]["scale"].as_f64().unwrap();
+    let card = rect_of(&state["popup"]["card_rect"]);
+    assert!(state["popup"]["visible_groups"].as_array().unwrap().is_empty(), "groups start hidden: {}", state["popup"]);
+    // The top band: just above the card, over the language group.
+    let (x, y) = (card.x + (20.0 * scale) as i32, card.y - (20.0 * scale) as i32);
+    let t = Instant::now();
+    cursor_to(x, y);
+    let revealed = app.wait_for("top group revealed", 3, |s| {
+        s["popup"]["visible_groups"].as_array().is_some_and(|g| g.iter().any(|n| n == "lang"))
+    });
+    let took = t.elapsed();
+    println!("[reveal] language group visible after {} ms (show dwell 150 + slide 220)", took.as_millis());
+    assert!(took >= Duration::from_millis(150), "dwell must be respected, took {took:?}");
+    assert!(!revealed["popup"]["visible_groups"].as_array().unwrap().iter().any(|n| n == "ask"), "only the hovered group opens");
+    sleep(Duration::from_millis(400));
+    shot_to(&app, "reveal-top");
+    // Moving away hides it after the hide delay plus the slide.
+    let t = Instant::now();
+    park_cursor();
+    sleep(Duration::from_millis(120));
+    assert!(
+        app.state()["popup"]["visible_groups"].as_array().unwrap().iter().any(|n| n == "lang"),
+        "still visible during the hide delay"
+    );
+    app.wait_for("top group hidden", 3, |s| s["popup"]["visible_groups"].as_array().is_some_and(|g| g.is_empty()));
+    println!("[reveal] group hidden {} ms after the cursor left (hide dwell 250 + slide 220)", t.elapsed().as_millis());
+    assert!(t.elapsed() >= Duration::from_millis(250));
+    app.cli("hide");
+}
+
+fn shot_to(app: &App, name: &str) {
+    let path = PathBuf::from(r"c:\_src\nirukta\.ai\design\app-shots").join(format!("step5-{name}.png"));
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let reply = app.cli(&format!("shot {}", path.display()));
+    assert_eq!(reply["ok"], true, "shot {name}: {reply}");
+    println!("[shot] {}", path.display());
+}
+
+fn run_hotkey_to_shown(app: &App, key: u16) -> Value {
+    park_cursor();
+    press_hotkey(key);
+    app.wait_for("phase shown", 40, |s| matches!(s["phase"].as_str(), Some("shown" | "error")));
+    let s = app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(400));
+    s
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn l_owner_shots() {
+    preflight();
+    let n = nonce();
+    let corrected = "Yesterday I went to the shop to buy a new laptop. The seller recommended a model with a big discount, and I was interested in it right away.";
+    let planted = "Yesterday I have gone to shop to buy a new laptop. The seller recomended a model with a big discount, and I was interested on it right away.";
+    let pf_answer = format!(
+        "[[corrected]]\n{corrected}\n[[changes]]\n1. have gone -> went: past simple is needed after yesterday\n2. shop -> the shop: a specific, known shop\n3. recomended -> recommended: spelling\n4. on -> in: interested in something\n"
+    );
+    let script = |chunk_delay_ms: u64| {
+        let mut sc = Script { chunk_delay_ms, ..Script::default() };
+        sc.answers.insert("proofread".into(), pf_answer.clone());
+        sc
+    };
+    let app = App::start(Some(&pf_answer));
+
+    // lookup
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_l1_{n}.txt"), "zawiadomienie");
+    notepad.select_all();
+    run_hotkey_to_shown(&app, KEY_7);
+    shot_to(&app, "lookup");
+    app.cli("hide");
+    drop(notepad);
+
+    // translate, streaming and done
+    let text = "Nobody at the launch event mentioned the elephant in the room: the new model still needs a cloud connection for almost everything. Early reviewers say the on-device features feel like an afterthought.";
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_l2_{n}.txt"), text);
+    notepad.select_all();
+    app._mock.set_script(script(120));
+    park_cursor();
+    press_hotkey(KEY_7);
+    app.wait_for("streaming", 30, |s| {
+        s["phase"] == "streaming" && s["sections"].as_array().is_some_and(|a| a.iter().any(|x| x["markdown"].as_str().is_some_and(|m| m.chars().count() > 40)))
+    });
+    app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(100));
+    shot_to(&app, "translate-streaming");
+    app.wait_for("phase shown", 60, |s| s["phase"] == "shown");
+    app._mock.set_script(script(5));
+    sleep(Duration::from_millis(400));
+    shot_to(&app, "translate-done");
+    app.cli("hide");
+    drop(notepad);
+
+    // proofread
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_l3_{n}.txt"), planted);
+    notepad.select_all();
+    run_hotkey_to_shown(&app, KEY_9);
+    shot_to(&app, "proofread");
+    app.cli("hide");
+    drop(notepad);
+
+    // region (preset rect, no overlay)
+    let reply = app.cli("region 300,200,640,300");
+    assert_eq!(reply["ok"], true);
+    app.wait_for("phase shown", 30, |s| matches!(s["phase"].as_str(), Some("shown" | "error")));
+    app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(400));
+    shot_to(&app, "region");
+    app.cli("hide");
+
+    // error: quota on every model
+    app._mock.set_script(Script {
+        rules: vec![nirukta_mock::Rule { model: None, key: None, mode: None, times: None, action: nirukta_mock::Action::RateDay }],
+        ..Script::default()
+    });
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_l4_{n}.txt"), text);
+    notepad.select_all();
+    let s = run_hotkey_to_shown(&app, KEY_7);
+    assert_eq!(s["phase"], "error", "{s:#}");
+    shot_to(&app, "error-quota");
+    app.cli("hide");
+    drop(notepad);
+    drop(app);
+
+    // bars always visible
+    let app = App::start_cfg(None, "bars_always_visible = true");
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_l5_{n}.txt"), text);
+    notepad.select_all();
+    let s = run_hotkey_to_shown(&app, KEY_7);
+    assert_eq!(s["popup"]["visible_groups"].as_array().unwrap().len(), 3, "{}", s["popup"]);
+    shot_to(&app, "bars-always");
+    app.cli("hide");
 }

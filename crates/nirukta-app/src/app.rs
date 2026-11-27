@@ -77,6 +77,8 @@ pub struct Shared {
 #[derive(Deserialize)]
 struct Command {
     cmd: String,
+    /// `shot` only: where to save the PNG of the popup.
+    path: Option<String>,
     /// `region` only: `[x, y, w, h]` in physical screen pixels, skips the overlay.
     rect: Option<[i64; 4]>,
 }
@@ -138,6 +140,7 @@ impl Shared {
     pub fn apply_config(&self, cfg: &Config) {
         let Some(services) = &self.services else { return };
         services.ui.set_popup_config(&cfg.popup);
+        services.ui.set_language(&cfg.language.target);
         match cfg.hotkeys() {
             Ok(keys) => {
                 let statuses = services.ui.register_hotkeys(&keys);
@@ -225,6 +228,17 @@ impl Shared {
         phase
     }
 
+    /// Runs the last command again (the error card's Try again button).
+    pub fn retry(self: &Arc<Self>) {
+        let (mode, foreground) = {
+            let run = lock(&self.run);
+            (run.last_command, run.foreground_at_hotkey)
+        };
+        if let Some(mode) = mode {
+            self.start(mode, foreground);
+        }
+    }
+
     /// Esc on the popup, or a `hide` command.
     pub fn dismiss(&self) {
         lock(&self.cancel).cancel();
@@ -286,6 +300,9 @@ impl Shared {
             Ok(e) => e,
             Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
         };
+        if let Some(s) = &self.services {
+            s.ui.set_source(&text);
+        }
         let request = Request { mode, input: Input::Text(text), target_lang, thread: vec![] };
         self.stream_answer(engine, request, generation, token, started).await;
     }
@@ -473,7 +490,7 @@ impl Shared {
 
     /// Handles one request line; the flag tells the caller to shut down after replying.
     pub async fn handle(self: &Arc<Self>, line: &str) -> (Value, bool) {
-        let Ok(Command { cmd, rect }) = serde_json::from_str(line) else {
+        let Ok(Command { cmd, rect, path }) = serde_json::from_str(line) else {
             return (json!({"ok": false, "error": "expected {\"cmd\": \"...\"}"}), false);
         };
         match cmd.as_str() {
@@ -498,6 +515,15 @@ impl Shared {
                 (json!({"ok": true, "phase": phase}), false)
             }
             "replace" => (self.replace().await, false),
+            "shot" => {
+                let (Some(services), Some(path)) = (&self.services, path) else {
+                    return (json!({"ok": false, "error": "shot needs a path and the desktop"}), false);
+                };
+                match services.ui.shot(std::path::Path::new(&path)) {
+                    Ok(()) => (json!({"ok": true, "path": path}), false),
+                    Err(e) => (json!({"ok": false, "error": e}), false),
+                }
+            }
             "hide" => {
                 self.dismiss();
                 (json!({"ok": true}), false)
@@ -535,7 +561,31 @@ impl Shared {
         let store = lock(&self.store);
         let cfg = store.current();
         let run = lock(&self.run);
-        let rect = self.services.as_ref().and_then(|s| s.ui.rect());
+        let info = self.services.as_ref().map(|s| s.ui.info());
+        let rect = info.as_ref().and_then(|i| i.window);
+        let r = |r: Option<Rect>| r.map(|r| json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h}));
+        let popup = info.as_ref().map(|i| {
+            json!({
+                "shown": i.shown,
+                "hwnd": i.hwnd,
+                "scale": i.scale,
+                "card_rect": r(i.card),
+                "work_area": r(i.work),
+                "content_height": i.content_h,
+                "card_height": i.card_h,
+                "scrolls": i.scrolls,
+                "visible_groups": i.groups,
+                "group_progress": i.group_t,
+                "glass": {
+                    "capture_ms": i.capture_ms,
+                    "blur_ms": i.blur_ms,
+                    "frame_ms": i.frame_ms,
+                    "show_ms": i.show_ms,
+                    "frames": i.frames,
+                },
+            })
+        });
+        let (cpu_ms, private_mb) = nirukta_platform_win::process_stats();
         let engine = {
             let slot = lock(&self.engine);
             slot.engine.as_ref().map(|e| {
@@ -556,7 +606,9 @@ impl Shared {
             "last_text": run.last_text,
             "sections": run.sections,
             "popup_visible": rect.is_some(),
-            "window_rect": rect.map(|r| json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})),
+            "window_rect": r(rect),
+            "popup": popup,
+            "process": {"cpu_ms": cpu_ms, "private_mb": private_mb},
             "foreground_at_hotkey": run.foreground_at_hotkey,
             "foreground_now": foreground_window(),
             "selection_ms": run.selection_ms,

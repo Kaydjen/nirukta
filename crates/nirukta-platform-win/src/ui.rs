@@ -6,43 +6,43 @@ use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use nirukta_core::config::{ParsedHotkeys, PopupConfig};
 use nirukta_core::platform::{PlatformError, PlatformResult, PopupHost, Rect, TrayAction};
-use nirukta_core::{AnswerEvent, Mode};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint,
-    GetDC, GetMonitorInfoW, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
-};
+use nirukta_core::{AnswerEvent, ErrorKind, Mode};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW,
-    WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    LWA_ALPHA,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HICON, ICONINFO,
+    IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::placement::{clamp_size, place};
-use crate::popup::{self, Fonts, Layout, Model};
+use nirukta_ui::SceneEvent;
+
+use crate::popup::{PopupInfo, PopupWin, TICK_IDLE_MS};
 
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
+const TICK_ID: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const ESC_ID: i32 = 100;
 const MENU_OPEN: usize = 1;
 const MENU_RELOAD: usize = 2;
@@ -56,8 +56,18 @@ pub enum UiEvent {
     Tray(TrayAction),
     /// The popup's Replace button was clicked.
     Replace,
-    /// The popup was closed with Esc.
+    /// The popup was closed with Esc or its close button.
     Dismissed,
+    /// Copy button of the popup.
+    Copy,
+    /// Pin button; the new state.
+    Pin(bool),
+    /// Language button of the popup.
+    LanguageMenu,
+    /// Send button of the follow-up row.
+    Followup,
+    /// The error card's button; which error it was showing.
+    ErrorAction(ErrorKind),
 }
 
 /// Outcome of registering one hotkey.
@@ -72,9 +82,12 @@ pub struct HotkeyStatus {
 enum Cmd {
     Register(Box<ParsedHotkeys>, Sender<Vec<HotkeyStatus>>),
     Config(Box<PopupConfig>),
+    Language(String),
+    Source(String),
     Show(Mode),
     Apply(AnswerEvent),
     Hide,
+    Shot(PathBuf, Sender<Result<(), String>>),
     Quit,
 }
 
@@ -82,7 +95,7 @@ enum Cmd {
 pub struct Ui {
     tx: Mutex<Sender<Cmd>>,
     hwnd: isize,
-    rect: Arc<Mutex<Option<Rect>>>,
+    info: Arc<Mutex<PopupInfo>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -91,16 +104,16 @@ impl Ui {
     pub fn spawn(events: Sender<UiEvent>) -> PlatformResult<Ui> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let rect = Arc::new(Mutex::new(None));
-        let rect_for_thread = rect.clone();
+        let info = Arc::new(Mutex::new(PopupInfo::default()));
+        let info_for_thread = info.clone();
         let thread = thread::Builder::new()
             .name("ui".into())
-            .spawn(move || run(rx, events, rect_for_thread, ready_tx))
+            .spawn(move || run(rx, events, info_for_thread, ready_tx))
             .map_err(|e| PlatformError(e.to_string()))?;
         let hwnd = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| PlatformError("the UI thread did not start".into()))??;
-        Ok(Ui { tx: Mutex::new(tx), hwnd, rect, thread: Mutex::new(Some(thread)) })
+        Ok(Ui { tx: Mutex::new(tx), hwnd, info, thread: Mutex::new(Some(thread)) })
     }
 
     fn send(&self, cmd: Cmd) {
@@ -126,6 +139,16 @@ impl Ui {
         self.send(Cmd::Config(Box::new(cfg.clone())));
     }
 
+    /// Target language code shown on the language button.
+    pub fn set_language(&self, code: &str) {
+        self.send(Cmd::Language(code.to_string()));
+    }
+
+    /// The text the next answer is about (proofread marks its changes against it).
+    pub fn set_source(&self, text: &str) {
+        self.send(Cmd::Source(text.to_string()));
+    }
+
     pub fn show(&self, mode: Mode) {
         self.send(Cmd::Show(mode));
     }
@@ -138,9 +161,21 @@ impl Ui {
         self.send(Cmd::Hide);
     }
 
+    /// Saves the composed popup as a PNG file.
+    pub fn shot(&self, path: &std::path::Path) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::Shot(path.to_path_buf(), tx));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err("the UI thread did not answer".into()))
+    }
+
     /// Popup rectangle in physical pixels while it is visible.
     pub fn rect(&self) -> Option<Rect> {
-        *self.rect.lock().unwrap_or_else(|e| e.into_inner())
+        self.info().window
+    }
+
+    /// Geometry and timings of the popup.
+    pub fn info(&self) -> PopupInfo {
+        self.info.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -157,6 +192,9 @@ impl PopupHost for Ui {
     }
     fn rect(&self) -> Option<Rect> {
         Ui::rect(self)
+    }
+    fn set_source(&mut self, text: &str) {
+        Ui::set_source(self, text);
     }
 }
 
@@ -177,14 +215,13 @@ impl Drop for Ui {
 }
 
 struct Inner {
-    cfg: PopupConfig,
-    model: Model,
-    visible: bool,
-    work: Rect,
-    fonts: Option<Fonts>,
-    button: Option<RECT>,
+    popup: PopupWin,
+    pending_source: Option<String>,
     registered: Vec<(i32, Mode)>,
     esc_registered: bool,
+    timer_ms: u32,
+    /// Error the popup is showing (for the error button).
+    error: Option<ErrorKind>,
 }
 
 struct State {
@@ -193,15 +230,15 @@ struct State {
     taskbar_created: u32,
     rx: Receiver<Cmd>,
     events: Sender<UiEvent>,
-    rect: Arc<Mutex<Option<Rect>>>,
-    inner: RefCell<Inner>,
+    info: Arc<Mutex<PopupInfo>>,
+    inner: RefCell<Option<Inner>>,
 }
 
 fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut _)
 }
 
-fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, rect: Arc<Mutex<Option<Rect>>>, ready: Sender<PlatformResult<isize>>) {
+fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, info: Arc<Mutex<PopupInfo>>, ready: Sender<PlatformResult<isize>>) {
     let state = Box::new(State {
         main: Cell::new(0),
         popup: Cell::new(0),
@@ -209,17 +246,8 @@ fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, rect: Arc<Mutex<Option<Rect>>
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         rx,
         events,
-        rect,
-        inner: RefCell::new(Inner {
-            cfg: PopupConfig::default(),
-            model: Model::new(Mode::Translate),
-            visible: false,
-            work: Rect { x: 0, y: 0, w: 1920, h: 1080 },
-            fonts: None,
-            button: None,
-            registered: vec![],
-            esc_registered: false,
-        }),
+        info,
+        inner: RefCell::new(None),
     });
     let state: &'static State = Box::leak(state);
     // SAFETY: classic window setup on this thread; the leaked state outlives every window.
@@ -273,7 +301,14 @@ fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, rect: Arc<Mutex<Option<Rect>>
         state.popup.set(popup.0 as isize);
         SetWindowLongPtrW(main, GWLP_USERDATA, state as *const State as isize);
         SetWindowLongPtrW(popup, GWLP_USERDATA, state as *const State as isize);
-        let _ = SetLayeredWindowAttributes(popup, Default::default(), 255, LWA_ALPHA);
+        *state.inner.borrow_mut() = Some(Inner {
+            popup: PopupWin::new(popup),
+            pending_source: None,
+            registered: vec![],
+            esc_registered: false,
+            timer_ms: 0,
+            error: None,
+        });
         add_tray(main);
         let _ = ready.send(Ok(main.0 as isize));
 
@@ -285,6 +320,10 @@ fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, rect: Arc<Mutex<Option<Rect>>
         remove_tray(main);
         let _ = DestroyWindow(popup);
     }
+}
+
+fn inner(st: &State) -> std::cell::RefMut<'_, Inner> {
+    std::cell::RefMut::map(st.inner.borrow_mut(), |o| o.as_mut().expect("the popup is created before any message"))
 }
 
 /// # Safety
@@ -308,10 +347,14 @@ unsafe extern "system" fn main_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
                 if id == ESC_ID {
                     hide_popup(st);
                     let _ = st.events.send(UiEvent::Dismissed);
-                } else if let Some(&(_, mode)) = st.inner.borrow().registered.iter().find(|(i, _)| *i == id) {
+                } else if let Some(&(_, mode)) = inner(st).registered.iter().find(|(i, _)| *i == id) {
                     let foreground = GetForegroundWindow().0 as isize;
                     let _ = st.events.send(UiEvent::Hotkey { mode, foreground });
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TICK_ID => {
+                tick(st, window);
                 LRESULT(0)
             }
             WM_TRAY => {
@@ -335,6 +378,29 @@ unsafe extern "system" fn main_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
     }
 }
 
+fn client_xy(lparam: LPARAM) -> (i32, i32) {
+    ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+/// Sends what the scene reported (clicks) to the app.
+fn forward(st: &State, events: Vec<SceneEvent>) {
+    for e in events {
+        let ev = match e {
+            SceneEvent::Close => UiEvent::Dismissed,
+            SceneEvent::Replace => UiEvent::Replace,
+            SceneEvent::Copy => UiEvent::Copy,
+            SceneEvent::Pin(on) => UiEvent::Pin(on),
+            SceneEvent::Language => UiEvent::LanguageMenu,
+            SceneEvent::Followup => UiEvent::Followup,
+            SceneEvent::ErrorAction => match inner(st).error {
+                Some(kind) => UiEvent::ErrorAction(kind),
+                None => continue,
+            },
+        };
+        let _ = st.events.send(ev);
+    }
+}
+
 unsafe extern "system" fn popup_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: called by the system on the UI thread for our window.
     unsafe {
@@ -342,17 +408,42 @@ unsafe extern "system" fn popup_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
-            WM_PAINT => {
-                paint(st, window);
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let hit = st.inner.borrow().button.is_some_and(|b| x >= b.left && x < b.right && y >= b.top && y < b.bottom);
-                if hit {
-                    let _ = st.events.send(UiEvent::Replace);
-                }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE | WM_MOUSEWHEEL => {
+                // A message sent from inside one of our own calls must not re-enter the popup.
+                let Ok(mut guard) = st.inner.try_borrow_mut() else { return LRESULT(0) };
+                let Some(inner) = guard.as_mut() else { return LRESULT(0) };
+                let (x, y) = client_xy(lparam);
+                let events = match msg {
+                    WM_MOUSEMOVE => {
+                        let (ev, track) = inner.popup.mouse_move(x, y);
+                        if track {
+                            let mut t = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: window,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut t);
+                        }
+                        ev
+                    }
+                    WM_LBUTTONDOWN => inner.popup.mouse_button(x, y, true),
+                    WM_LBUTTONUP => inner.popup.mouse_button(x, y, false),
+                    WM_MOUSEWHEEL => {
+                        // lparam is in screen coordinates here
+                        let mut p = POINT { x, y };
+                        let _ = ScreenToClient(window, &mut p);
+                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                        inner.popup.wheel(p.x, p.y, delta);
+                        vec![]
+                    }
+                    _ => {
+                        inner.popup.mouse_leave();
+                        vec![]
+                    }
+                };
+                drop(guard);
+                forward(st, events);
                 LRESULT(0)
             }
             _ => DefWindowProcW(window, msg, wparam, lparam),
@@ -360,44 +451,84 @@ unsafe extern "system" fn popup_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
     }
 }
 
+/// Timer tick: cursor reveal and slide animation; stops the timer once the popup is hidden.
+fn tick(st: &State, main: HWND) {
+    let mut inn = inner(st);
+    match inn.popup.tick() {
+        Some(ms) if ms != inn.timer_ms => {
+            inn.timer_ms = ms;
+            // SAFETY: our own window and timer id.
+            unsafe {
+                SetTimer(Some(main), TICK_ID, ms, None);
+            }
+        }
+        Some(_) => {}
+        None => stop_timer(&mut inn, main),
+    }
+    *st.info.lock().unwrap_or_else(|e| e.into_inner()) = inn.popup.info.clone();
+}
+
+fn stop_timer(inn: &mut Inner, main: HWND) {
+    if inn.timer_ms != 0 {
+        inn.timer_ms = 0;
+        // SAFETY: our own window and timer id.
+        unsafe {
+            let _ = KillTimer(Some(main), TICK_ID);
+        }
+    }
+}
+
+fn publish(st: &State) {
+    let info = inner(st).popup.info.clone();
+    *st.info.lock().unwrap_or_else(|e| e.into_inner()) = info;
+}
+
 fn drain(st: &State) {
-    let mut dirty = false;
+    let mut changed = false;
     while let Ok(cmd) = st.rx.try_recv() {
         match cmd {
             Cmd::Register(keys, reply) => {
                 let _ = reply.send(register_all(st, &keys));
             }
-            Cmd::Config(cfg) => {
-                st.inner.borrow_mut().cfg = *cfg;
-                dirty |= st.inner.borrow().visible;
-            }
+            Cmd::Config(cfg) => inner(st).popup.set_config(&cfg),
+            Cmd::Language(code) => inner(st).popup.set_language(&code),
+            Cmd::Source(text) => inner(st).pending_source = Some(text),
             Cmd::Show(mode) => {
                 begin_show(st, mode);
-                dirty = true;
+                changed = false;
             }
             Cmd::Apply(event) => {
-                let mut inner = st.inner.borrow_mut();
-                inner.model.apply(&event);
-                dirty |= inner.visible;
+                let mut inn = inner(st);
+                if let AnswerEvent::Error(kind) = &event {
+                    inn.error = Some(*kind);
+                }
+                inn.popup.apply(&event);
+                changed = true;
             }
             Cmd::Hide => hide_popup(st),
+            Cmd::Shot(path, reply) => {
+                let r = inner(st).popup.shot(&path).map_err(|e| e.to_string());
+                let _ = reply.send(r);
+            }
             Cmd::Quit => {
                 // SAFETY: destroys our own window; WM_DESTROY ends the loop.
                 unsafe {
                     unregister_all(st);
+                    stop_timer(&mut inner(st), hwnd(st.main.get()));
                     let _ = DestroyWindow(hwnd(st.main.get()));
                 }
                 return;
             }
         }
     }
-    if dirty {
-        relayout(st);
+    if changed {
+        inner(st).popup.flush();
     }
+    publish(st);
 }
 
 fn unregister_all(st: &State) {
-    let mut inner = st.inner.borrow_mut();
+    let mut inner = inner(st);
     for (id, _) in inner.registered.drain(..) {
         // SAFETY: ids were registered on this window.
         unsafe {
@@ -423,7 +554,7 @@ fn register_all(st: &State, keys: &ParsedHotkeys) -> Vec<HotkeyStatus> {
         let res = unsafe { RegisterHotKey(Some(hwnd(st.main.get())), id, mods, u32::from(hk.key.vk())) };
         let error = match res {
             Ok(()) => {
-                st.inner.borrow_mut().registered.push((id, mode));
+                inner(st).registered.push((id, mode));
                 None
             }
             Err(e) => {
@@ -459,17 +590,26 @@ fn begin_show(st: &State, mode: Mode) {
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         (work, dx.max(96))
     };
-    let mut inner = st.inner.borrow_mut();
-    inner.model = Model::new(mode);
-    inner.work = work;
-    if inner.fonts.as_ref().is_none_or(|f| f.dpi != dpi) {
-        inner.fonts = Some(Fonts::new(dpi));
+    let main = hwnd(st.main.get());
+    let mut inn = inner(st);
+    inn.error = None;
+    let source = inn.pending_source.take();
+    match inn.popup.show(mode, source, work, dpi) {
+        Ok(()) => {
+            if inn.timer_ms == 0 {
+                inn.timer_ms = TICK_IDLE_MS;
+                // SAFETY: our own window and timer id.
+                unsafe {
+                    SetTimer(Some(main), TICK_ID, TICK_IDLE_MS, None);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("cannot show the popup: {e}"),
     }
-    inner.visible = true;
-    if !inner.esc_registered {
+    if !inn.esc_registered && inn.popup.is_shown() {
         // SAFETY: Esc is only ours while the popup is up.
-        let ok = unsafe { RegisterHotKey(Some(hwnd(st.main.get())), ESC_ID, MOD_NOREPEAT, 0x1B) }.is_ok();
-        inner.esc_registered = ok;
+        let ok = unsafe { RegisterHotKey(Some(main), ESC_ID, MOD_NOREPEAT, 0x1B) }.is_ok();
+        inn.esc_registered = ok;
         if !ok {
             tracing::warn!("Esc is taken by another app; the popup cannot be closed with it");
         }
@@ -477,83 +617,17 @@ fn begin_show(st: &State, mode: Mode) {
 }
 
 fn hide_popup(st: &State) {
-    let mut inner = st.inner.borrow_mut();
-    inner.visible = false;
-    inner.button = None;
-    if inner.esc_registered {
+    let main = hwnd(st.main.get());
+    let mut inn = inner(st);
+    inn.popup.hide();
+    inn.pending_source = None;
+    stop_timer(&mut inn, main);
+    if inn.esc_registered {
         // SAFETY: registered earlier on this window.
         unsafe {
-            let _ = UnregisterHotKey(Some(hwnd(st.main.get())), ESC_ID);
+            let _ = UnregisterHotKey(Some(main), ESC_ID);
         }
-        inner.esc_registered = false;
-    }
-    drop(inner);
-    // SAFETY: our own window.
-    unsafe {
-        let _ = ShowWindow(hwnd(st.popup.get()), SW_HIDE);
-    }
-    *st.rect.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// Sizes and places the popup for the current content, shows it without
-/// taking focus and re-asserts topmost.
-fn relayout(st: &State) {
-    let popup = hwnd(st.popup.get());
-    let (x, y, w, h, alpha) = {
-        let mut inner = st.inner.borrow_mut();
-        let Some(fonts) = inner.fonts.as_ref() else { return };
-        let scale = fonts.dpi as f32 / 96.0;
-        let cfg = &inner.cfg;
-        let margin = (cfg.margin_px as f32 * scale) as i32;
-        let max = ((cfg.max_width as f32 * scale) as u32, (cfg.max_height as f32 * scale) as u32);
-        let (w, _) = clamp_size((max.0, 1), max, inner.work, margin);
-        // SAFETY: measuring on the popup's own DC.
-        let layout: Layout = unsafe {
-            let hdc = GetDC(Some(popup));
-            let l = popup::layout(hdc, fonts, &inner.model, w as i32);
-            ReleaseDC(Some(popup), hdc);
-            l
-        };
-        let (_, h) = clamp_size((w, layout.height.max(1) as u32), max, inner.work, margin);
-        let (x, y) = place(cfg.corner, inner.work, (w, h), margin);
-        let alpha = (cfg.opacity.clamp(0.1, 1.0) * 255.0) as u8;
-        inner.button = layout.button;
-        (x, y, w as i32, h as i32, alpha)
-    };
-    // SAFETY: our own window; NOACTIVATE keeps the user's focus where it was.
-    unsafe {
-        let _ = SetLayeredWindowAttributes(popup, Default::default(), alpha, LWA_ALPHA);
-        let _ = SetWindowPos(popup, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
-        let _ = InvalidateRect(Some(popup), None, false);
-        let mut r = RECT::default();
-        if GetWindowRect(popup, &mut r).is_ok() {
-            *st.rect.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Rect { x: r.left, y: r.top, w: (r.right - r.left) as u32, h: (r.bottom - r.top) as u32 });
-        }
-    }
-}
-
-fn paint(st: &State, window: HWND) {
-    let inner = st.inner.borrow();
-    let Some(fonts) = inner.fonts.as_ref() else { return };
-    // SAFETY: standard double-buffered WM_PAINT.
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(window, &mut ps);
-        let mut client = RECT::default();
-        let _ = GetClientRect(window, &mut client);
-        let (w, h) = (client.right, client.bottom);
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old = SelectObject(mem, HGDIOBJ(bmp.0));
-        let layout = popup::layout(mem, fonts, &inner.model, w);
-        popup::paint(mem, fonts, &layout, w, h);
-        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
-        let _ = EndPaint(window, &ps);
+        inn.esc_registered = false;
     }
 }
 

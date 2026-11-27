@@ -88,6 +88,8 @@ pub trait PopupHost {
     fn hide(&mut self);
     /// Current popup rectangle, if visible.
     fn rect(&self) -> Option<Rect>;
+    /// The text the next answer is about; a proofread popup marks its changes against it.
+    fn set_source(&mut self, _text: &str) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

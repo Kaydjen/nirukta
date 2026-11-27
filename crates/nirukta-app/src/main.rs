@@ -13,7 +13,7 @@ use std::{io, thread};
 
 use anyhow::Context;
 use nirukta_core::platform::TrayAction;
-use nirukta_core::{ConfigEvent, ConfigStore, watch};
+use nirukta_core::{ConfigEvent, ConfigStore, ErrorKind, watch};
 use nirukta_platform_win::{Clipboard, Ui, UiEvent};
 use serde_json::json;
 use tracing_subscriber::filter::LevelFilter;
@@ -21,22 +21,26 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 use crate::app::{Services, Shared};
 
-const USAGE: &str = "usage: nirukta [--config <path>] [translate|region|proofread|replace|hide|state|quit]";
-const COMMANDS: [&str; 7] = ["translate", "region", "proofread", "replace", "hide", "state", "quit"];
+const USAGE: &str = "usage: nirukta [--config <path>] [translate|region [x,y,w,h]|proofread|replace|hide|state|shot <path>|quit]";
+const COMMANDS: [&str; 8] = ["translate", "region", "proofread", "replace", "hide", "state", "shot", "quit"];
 
 struct Cli {
     config: Option<PathBuf>,
     command: Option<String>,
+    /// `shot`: the PNG path; `region`: `x,y,w,h` in screen pixels.
+    arg: Option<String>,
 }
 
 fn parse_args() -> Result<Cli, String> {
-    let mut cli = Cli { config: None, command: None };
+    let mut cli = Cli { config: None, command: None, arg: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--config" {
             cli.config = Some(args.next().ok_or("--config needs a path")?.into());
         } else if COMMANDS.contains(&arg.as_str()) && cli.command.is_none() {
             cli.command = Some(arg);
+        } else if cli.command.is_some() && cli.arg.is_none() {
+            cli.arg = Some(arg);
         } else {
             return Err(format!("unexpected argument `{arg}`"));
         }
@@ -74,7 +78,28 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let pipe = ipc::pipe_name(cli.config.as_deref());
 
     if let Some(command) = cli.command {
-        return match ipc::send(&pipe, &json!({ "cmd": command }).to_string()).await {
+        let mut request = json!({ "cmd": command });
+        match (command.as_str(), cli.arg) {
+            ("shot", Some(path)) => request["path"] = json!(path),
+            ("region", Some(rect)) => {
+                let parts: Result<Vec<i64>, _> = rect.split(',').map(|v| v.trim().parse::<i64>()).collect();
+                match parts {
+                    Ok(p) if p.len() == 4 => request["rect"] = json!(p),
+                    _ => {
+                        eprintln!("region takes x,y,w,h
+{USAGE}");
+                        return Ok(ExitCode::from(2));
+                    }
+                }
+            }
+            (_, Some(extra)) => {
+                eprintln!("unexpected argument `{extra}`
+{USAGE}");
+                return Ok(ExitCode::from(2));
+            }
+            _ => {}
+        }
+        return match ipc::send(&pipe, &request.to_string()).await {
             Ok(reply) => {
                 println!("{reply}");
                 Ok(ExitCode::SUCCESS)
@@ -139,6 +164,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         });
                     }
                     UiEvent::Dismissed => shared.dismiss(),
+                    UiEvent::ErrorAction(ErrorKind::QuotaAllKeys) => nirukta_platform_win::open_path(&shared.config_path()),
+                    UiEvent::ErrorAction(_) => shared.retry(),
+                    // Behaviour of these arrives with the follow-up step; the buttons are drawn and report here.
+                    UiEvent::Copy => tracing::info!("popup: copy (not implemented yet)"),
+                    UiEvent::Pin(on) => tracing::info!(on, "popup: pin (not implemented yet)"),
+                    UiEvent::LanguageMenu => tracing::info!("popup: language menu (not implemented yet)"),
+                    UiEvent::Followup => tracing::info!("popup: follow-up (not implemented yet)"),
                     UiEvent::Tray(TrayAction::Quit) => shared.request_quit(),
                     UiEvent::Tray(TrayAction::Reload) => shared.reload_config(),
                     UiEvent::Tray(TrayAction::OpenConfig) => nirukta_platform_win::open_path(&shared.config_path()),

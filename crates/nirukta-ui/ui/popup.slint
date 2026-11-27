@@ -1,0 +1,339 @@
+// The popup scene. It draws content only (text, icons, hairlines); the smoked-glass fill under
+// every card is made by the host from a blurred snapshot of the screen. All lengths are logical px.
+
+export struct Block {
+    // 0 title, 1 body, 2 lead text, 3 dim, 4 diff text
+    kind: int,
+    text: styled-text,
+}
+
+component IconBtn inherits Rectangle {
+    in property <string> path;
+    in property <bool> on: false;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: ta.has-hover ? #ffffff14 : transparent;
+    Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.path;
+        stroke: (root.on || ta.has-hover) ? #f4f4f4 : #9c9c9c;
+        stroke-width: 1.4px;
+        fill: root.on ? #f4f4f4 : transparent;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component Glass inherits Rectangle {
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: #ffffff14;
+}
+
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> accent: false;
+    callback clicked();
+    height: 30px;
+    width: t.preferred-width + 28px;
+    border-radius: 7px;
+    background: ta.has-hover ? #ffffff24 : #ffffff14;
+    t := Text {
+        text: root.label;
+        color: root.accent ? (ta.has-hover ? #ef4b4e : #e5383b) : #f4f4f4;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PopupScene inherits Window {
+    background: transparent;
+    default-font-size: 13px;
+    default-font-family: "Segoe UI";
+
+    // card position inside the window
+    in property <length> cy;
+    in property <length> ch;
+    // group sizes and slide-out distance
+    in property <length> top-h: 38px;
+    in property <length> ask-h: 46px;
+    in property <length> gap: 6px;
+    in property <length> slide: 40px;
+    in property <length> lang-w: 64px;
+    in property <length> act-w: 112px;
+    // reveal progress of the language group, the action group and the follow-up group (0..1)
+    in property <float> t-lang: 0;
+    in property <float> t-act: 0;
+    in property <float> t-ask: 0;
+    in property <bool> pinned: false;
+
+    in property <[Block]> blocks;
+    in property <bool> failed: false;
+    in property <bool> loading: false;
+    in property <bool> caret-on: true;
+    in property <bool> has-replace: false;
+    in property <string> lang-code: "RU";
+    in property <string> err-title;
+    in property <string> err-body;
+    in property <string> err-button;
+    out property <length> content-h: body.preferred-height;
+    out property <length> scroll-y: -fl.content-y;
+
+    callback dismiss();
+    callback replace();
+    callback copy();
+    callback pin(bool);
+    callback language();
+    callback followup();
+    callback error-action();
+
+    // ---- language group (top left) ----
+    Rectangle {
+        x: 0px;
+        y: root.cy - root.gap - root.top-h;
+        width: root.lang-w;
+        height: root.top-h + root.gap;
+        clip: true;
+        if root.t-lang > 0.001: Glass {
+            x: 0px;
+            y: (1 - root.t-lang) * root.slide;
+            width: root.lang-w;
+            height: root.top-h;
+            opacity: root.t-lang;
+            Text {
+                x: 14px;
+                text: root.lang-code;
+                color: lg.has-hover ? #f4f4f4 : #9c9c9c;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Path {
+                x: parent.width - 24px;
+                y: (parent.height - 9px) / 2;
+                width: 9px;
+                height: 9px;
+                viewbox-width: 9;
+                viewbox-height: 9;
+                commands: "M 1.5 3 L 4.5 6 L 7.5 3";
+                stroke: lg.has-hover ? #f4f4f4 : #9c9c9c;
+                stroke-width: 1.3px;
+                fill: transparent;
+            }
+            lg := TouchArea {
+                clicked => { root.language(); }
+            }
+        }
+    }
+
+    // ---- action group (top right): pin, copy, close ----
+    Rectangle {
+        x: root.width - root.act-w;
+        y: root.cy - root.gap - root.top-h;
+        width: root.act-w;
+        height: root.top-h + root.gap;
+        clip: true;
+        if root.t-act > 0.001: Glass {
+            x: 0px;
+            y: (1 - root.t-act) * root.slide;
+            width: root.act-w;
+            height: root.top-h;
+            opacity: root.t-act;
+            IconBtn {
+                x: 7px;
+                y: (parent.height - self.height) / 2;
+                path: "M 6 2.5 H 10 M 7 2.5 V 6.5 L 4.5 9.5 H 11.5 L 9 6.5 V 2.5 M 8 9.5 V 13.5";
+                on: root.pinned;
+                clicked => { root.pin(!root.pinned); }
+            }
+            IconBtn {
+                x: 41px;
+                y: (parent.height - self.height) / 2;
+                path: "M 6 5.5 H 12.5 V 13 H 6 Z M 3.5 10.5 V 3 H 10";
+                clicked => { root.copy(); }
+            }
+            IconBtn {
+                x: 75px;
+                y: (parent.height - self.height) / 2;
+                path: "M 4 4 L 12 12 M 12 4 L 4 12";
+                clicked => { root.dismiss(); }
+            }
+        }
+    }
+
+    // ---- follow-up group (below the card) ----
+    Rectangle {
+        x: 0px;
+        y: root.cy + root.ch;
+        width: root.width;
+        height: root.gap + root.ask-h;
+        clip: true;
+        if root.t-ask > 0.001: Glass {
+            x: 0px;
+            y: root.gap - (1 - root.t-ask) * root.slide;
+            width: root.width;
+            height: root.ask-h;
+            opacity: root.t-ask;
+            Rectangle {
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+                border-radius: 7px;
+                background: #00000066;
+                border-width: 1px;
+                border-color: #ffffff0d;
+                Text {
+                    x: 12px;
+                    width: parent.width - 52px;
+                    text: "Ask about this\u{2026}";
+                    color: #727272;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                IconBtn {
+                    x: parent.width - self.width - 2px;
+                    y: (parent.height - self.height) / 2;
+                    path: "M 2.5 8 L 13.5 2.5 L 10 13.5 L 7.5 9 Z M 13.5 2.5 L 7.5 9";
+                    clicked => { root.followup(); }
+                }
+            }
+        }
+    }
+
+    // ---- content card ----
+    Rectangle {
+        x: 0px;
+        y: root.cy;
+        width: root.width;
+        height: root.ch;
+
+        // hairline above the content; kept apart from the clipping rectangle
+        Rectangle {
+            z: 1;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: #ffffff14;
+        }
+
+        Rectangle {
+        border-radius: 14px;
+        clip: true;
+        fl := Flickable {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: max(body.preferred-height, self.height);
+
+            body := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: fl.width;
+                padding: 16px;
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 8px;
+                alignment: start;
+
+                if !root.failed: VerticalLayout {
+                    spacing: 8px;
+                    for b in root.blocks: VerticalLayout {
+                        if b.kind == 0: StyledText {
+                            text: b.text;
+                            default-color: #f4f4f4;
+                            default-font-size: 22px;
+                        }
+                        if b.kind == 1: StyledText {
+                            text: b.text;
+                            default-color: #dedede;
+                            default-font-size: 13px;
+                        }
+                        if b.kind == 2: StyledText {
+                            text: b.text;
+                            default-color: #f4f4f4;
+                            default-font-size: 16px;
+                        }
+                        if b.kind == 3: StyledText {
+                            text: b.text;
+                            default-color: #9c9c9c;
+                            default-font-size: 12px;
+                        }
+                        if b.kind == 4: StyledText {
+                            text: b.text;
+                            default-color: #f4f4f4;
+                            default-font-size: 15px;
+                        }
+                    }
+                    if root.loading: Rectangle {
+                        height: 16px;
+                        Rectangle {
+                            x: 0px;
+                            y: 1px;
+                            width: 2px;
+                            height: 14px;
+                            border-radius: 1px;
+                            background: #e5383b;
+                            opacity: root.caret-on ? 1 : 0.15;
+                        }
+                    }
+                    if root.has-replace: Rectangle {
+                        height: 38px;
+                        Action {
+                            x: 0px;
+                            y: 8px;
+                            label: "Replace";
+                            accent: true;
+                            clicked => { root.replace(); }
+                        }
+                    }
+                }
+                if root.failed: VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.err-title;
+                        color: #f4f4f4;
+                        font-size: 16px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.err-body;
+                        color: #9c9c9c;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    if root.err-button != "": Rectangle {
+                        height: 44px;
+                        Action {
+                            x: 0px;
+                            y: 12px;
+                            label: root.err-button;
+                            clicked => { root.error-action(); }
+                        }
+                    }
+                }
+            }
+        }
+        }
+        // scroll position mark, only when the content is taller than the card
+        if body.preferred-height > root.ch + 1px: Rectangle {
+            x: parent.width - 5px;
+            y: 6px + (parent.height - 12px) * (-fl.content-y / body.preferred-height);
+            width: 2px;
+            height: (parent.height - 12px) * (root.ch / body.preferred-height);
+            border-radius: 1px;
+            background: #ffffff33;
+        }
+    }
+}

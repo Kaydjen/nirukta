@@ -71,6 +71,8 @@ pub struct Shared {
     usage_path: Option<PathBuf>,
     hotkeys: Mutex<Vec<HotkeyStatus>>,
     generation: AtomicU64,
+    /// Number of configs applied so far (the state reports it, tests wait on it).
+    applied: AtomicU64,
     cancel: Mutex<CancelToken>,
 }
 
@@ -104,6 +106,7 @@ impl Shared {
             usage_path,
             hotkeys: Mutex::default(),
             generation: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
             cancel: Mutex::default(),
         })
     }
@@ -138,6 +141,11 @@ impl Shared {
 
     /// Applies a (re)loaded config: popup look, hotkeys, engine.
     pub fn apply_config(&self, cfg: &Config) {
+        self.apply_services(cfg);
+        self.applied.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn apply_services(&self, cfg: &Config) {
         let Some(services) = &self.services else { return };
         services.ui.set_popup_config(&cfg.popup);
         services.ui.set_language(&cfg.language.target);
@@ -147,7 +155,9 @@ impl Shared {
                 for s in &statuses {
                     match &s.error {
                         None => tracing::info!(mode = ?s.mode, hotkey = %s.hotkey, "hotkey registered"),
-                        Some(e) => tracing::warn!(mode = ?s.mode, hotkey = %s.hotkey, "hotkey not registered: {e}"),
+                        Some(e) => tracing::warn!(
+                            mode = ?s.mode, hotkey = %s.hotkey, kept = ?s.active, "hotkey not registered, keeping the previous one: {e}"
+                        ),
                     }
                 }
                 *lock(&self.hotkeys) = statuses;
@@ -548,9 +558,17 @@ impl Shared {
                 (name, json!(s.error.clone().unwrap_or_else(|| "ok".into())))
             })
             .collect();
+        let active: serde_json::Map<String, Value> = statuses
+            .iter()
+            .map(|s| {
+                let name = serde_json::to_value(s.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                (name, json!(s.active))
+            })
+            .collect();
         json!({
             "status": status,
             "detail": detail,
+            "active": active,
             "esc_grabbed": esc_grabbed,
             "translate": cfg.hotkeys.translate,
             "region": cfg.hotkeys.region,
@@ -575,6 +593,7 @@ impl Shared {
                 "content_height": i.content_h,
                 "card_height": i.card_h,
                 "scrolls": i.scrolls,
+                "opacity": i.opacity,
                 "visible_groups": i.groups,
                 "group_progress": i.group_t,
                 "glass": {
@@ -596,7 +615,8 @@ impl Shared {
                     .iter()
                     .map(|(m, u)| (m.clone(), json!({"requests": u.requests, "exhausted_keys": u.exhausted.len()})))
                     .collect();
-                json!({"keys": e.key_count(), "day": usage.day, "models": models})
+                let chain = slot.cfg.as_ref().map(|c| c.models.clone());
+                json!({"keys": e.key_count(), "day": usage.day, "models": models, "chain": chain})
             })
         };
         json!({
@@ -630,6 +650,7 @@ impl Shared {
             "popup_corner": cfg.popup.corner,
             "target_lang": cfg.language.target,
             "hotkeys": self.hotkey_state(cfg, info.as_ref().is_some_and(|i| i.esc_grabbed)),
+            "config_generation": self.applied.load(Ordering::Acquire),
             "error_view": info.as_ref().and_then(|i| i.error.as_ref()).map(|e| json!({"title": e.title, "body": e.body, "button": e.button})),
         })
     }

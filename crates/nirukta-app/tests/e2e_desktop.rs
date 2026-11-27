@@ -379,6 +379,7 @@ struct App {
     _mock: MockServer,
     _rt: tokio::runtime::Runtime,
     dir: tempfile::TempDir,
+    keys: PathBuf,
     config: PathBuf,
     instance: String,
     child: std::sync::Mutex<Child>,
@@ -426,6 +427,7 @@ impl App {
             _mock: mock,
             _rt: rt,
             dir,
+            keys,
             config,
             instance,
             child: std::sync::Mutex::new(child),
@@ -473,6 +475,32 @@ impl App {
 
     fn state(&self) -> Value {
         self.cli("state")
+    }
+
+    /// Rewrites the config file of the running app (hot reload picks it up).
+    fn write_config(&self, hotkeys: [&str; 3], popup_toml: &str, models_toml: &str) {
+        let text = render_config(hotkeys, popup_toml, &self._mock.url(), &self.keys, models_toml);
+        std::fs::write(&self.config, text).unwrap();
+    }
+
+    /// Waits until a config newer than `generation` is applied; returns the state.
+    fn wait_applied(&self, generation: u64) -> Value {
+        self.wait_for("config applied", 10, |s| s["config_generation"].as_u64().is_some_and(|g| g > generation))
+    }
+
+    fn generation(&self) -> u64 {
+        self.state()["config_generation"].as_u64().unwrap()
+    }
+
+    /// Everything the app logged so far.
+    fn log_text(&self) -> String {
+        let mut text = String::new();
+        if let Ok(rd) = std::fs::read_dir(self.dir.path().join("logs")) {
+            for e in rd.flatten() {
+                text.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            }
+        }
+        text
     }
 
     /// Polls `state` until `done` accepts it.
@@ -1293,7 +1321,10 @@ fn l_owner_shots() {
 
 // ---------------------------------------------------------------- error states and hot reload
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey};
+
+const KEY_5: u16 = 0x35;
+const KEY_6: u16 = 0x36;
 
 /// Holds a global hotkey like another application would, until dropped.
 struct Squatter {
@@ -1501,4 +1532,144 @@ fn q_esc_closes_the_popup() {
     let s = app.wait_for("error closed by Esc", 5, |s| s["popup_visible"] == false && s["phase"] == "idle");
     assert_eq!(s["hotkeys"]["esc_grabbed"], false);
     assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)));
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn r_hot_reload_popup_and_engine() {
+    preflight();
+    let app = App::start(None);
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_r_{}.txt", nonce()), "Hot reload paragraph for the popup.");
+    notepad.select_all();
+    let (work, scale) = work_and_scale(notepad.hwnd);
+    let margin = (16.0 * scale).round() as i32;
+
+    let s = trigger(&app, KEY_7);
+    let win = rect_of(&s["window_rect"]);
+    assert_eq!(
+        (win.x + win.w as i32, win.y + win.h as i32),
+        (work.x + work.w as i32 - margin, work.y + work.h as i32 - margin),
+        "starts bottom-right"
+    );
+    assert_eq!(s["engine"]["chain"].as_array().unwrap().len(), 3);
+    hide_and_wait(&app);
+
+    // Corner, size, opacity and the model chain change while the app runs.
+    let g = app.generation();
+    app.write_config(DEFAULT_KEYS, "corner = \"top-left\"\nmax_width = 300\nopacity = 0.4", "models = [\"model-a\", \"model-b\"]");
+    let s = app.wait_applied(g);
+    assert_eq!(s["popup_corner"], "top-left");
+    assert_eq!(s["config_error"], Value::Null);
+    assert_eq!(s["engine"]["chain"], json!(["model-a", "model-b"]), "the engine was rebuilt: {}", s["engine"]);
+    assert_eq!(s["hotkeys"]["status"], "ok");
+
+    app._mock.reset();
+    let s = trigger(&app, KEY_7);
+    assert_eq!(s["phase"], "shown", "{s:#}\n{}", app.log_tail());
+    let win = rect_of(&s["window_rect"]);
+    assert_eq!((win.x, win.y), (work.x + margin, work.y + margin), "next show is at the top-left corner: {win:?} in {work:?}");
+    let card = rect_of(&s["popup"]["card_rect"]);
+    assert_eq!(card.w as f32, (300.0 * scale).round(), "max_width applies on the next show");
+    let opacity = s["popup"]["opacity"].as_f64().unwrap();
+    assert!((opacity - 0.4).abs() < 0.001, "opacity applies on the next show: {opacity}");
+    let reqs = app._mock.requests();
+    assert!(!reqs.is_empty() && reqs.iter().all(|r| r.model == "model-a"), "requests use the new chain: {reqs:?}");
+    hide_and_wait(&app);
+
+    // A broken file changes nothing and is reported.
+    let g = app.generation();
+    std::fs::write(&app.config, "[popup\ncorner = = =").unwrap();
+    let s = app.wait_for("config error", 10, |s| s["config_error"].is_string());
+    assert_eq!(s["popup_corner"], "top-left");
+    assert_eq!(s["config_generation"].as_u64(), Some(g), "a broken file is not applied");
+    let s = trigger(&app, KEY_7);
+    let win = rect_of(&s["window_rect"]);
+    assert_eq!((win.x, win.y), (work.x + margin, work.y + margin), "the last good corner still applies");
+    hide_and_wait(&app);
+
+    // And a good file clears the error.
+    app.write_config(DEFAULT_KEYS, "corner = \"bottom-left\"", "");
+    let s = app.wait_applied(g);
+    assert_eq!(s["config_error"], Value::Null);
+    let s = trigger(&app, KEY_7);
+    let win = rect_of(&s["window_rect"]);
+    assert_eq!(win.x, work.x + margin, "bottom-left: {win:?}");
+    assert_eq!(win.y + win.h as i32, work.y + work.h as i32 - margin);
+    hide_and_wait(&app);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn s_hot_reload_hotkeys() {
+    preflight();
+    let app = App::start(None);
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_s_{}.txt", nonce()), "Hot reload paragraph for the hotkeys.");
+    notepad.select_all();
+    let new_keys = ["Ctrl+Alt+Shift+6", DEFAULT_KEYS[1], DEFAULT_KEYS[2]];
+
+    let s = trigger(&app, KEY_7);
+    assert_eq!(s["phase"], "shown");
+    hide_and_wait(&app);
+
+    // translate moves to a free combination: the new one fires, the old one does not.
+    let g = app.generation();
+    app.write_config(new_keys, "", "");
+    let s = app.wait_applied(g);
+    assert_eq!(s["hotkeys"]["status"], "ok", "{}", s["hotkeys"]);
+    assert_eq!(s["hotkeys"]["active"]["translate"], "Ctrl+Alt+Shift+6");
+    assert_eq!(s["hotkeys"]["active"]["region"], "Ctrl+Alt+Shift+8", "unchanged hotkeys stay bound");
+    let text_before = s["last_text"].clone();
+    park_cursor();
+    press_hotkey(KEY_7);
+    sleep(Duration::from_millis(1200));
+    let s = app.state();
+    assert_eq!(s["phase"], "idle", "the old combination no longer fires: {s:#}");
+    assert_eq!(s["popup_visible"], false);
+    assert_eq!(s["last_text"], text_before);
+    let s = trigger(&app, KEY_6);
+    assert_eq!(s["phase"], "shown", "{s:#}\n{}", app.log_tail());
+    hide_and_wait(&app);
+
+    // A broken file keeps the last good hotkeys.
+    std::fs::write(&app.config, "[hotkeys\ntranslate =").unwrap();
+    let s = app.wait_for("config error", 10, |s| s["config_error"].is_string());
+    assert_eq!(s["hotkeys"]["active"]["translate"], "Ctrl+Alt+Shift+6");
+    let s = trigger(&app, KEY_6);
+    assert_eq!(s["phase"], "shown", "the old hotkey still works after a broken file");
+    hide_and_wait(&app);
+
+    // A combination another application already holds: refused, the old one stays.
+    let squat = Squatter::take(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, KEY_5).expect("Ctrl+Alt+Shift+5 must be free");
+    let clash = ["Ctrl+Alt+Shift+5", DEFAULT_KEYS[1], DEFAULT_KEYS[2]];
+    let g = app.generation();
+    app.write_config(clash, "", "");
+    let s = app.wait_applied(g);
+    assert_eq!(s["config_error"], Value::Null);
+    let detail = s["hotkeys"]["detail"]["translate"].as_str().unwrap().to_string();
+    assert_ne!(detail, "ok", "the clash is reported: {}", s["hotkeys"]);
+    assert_eq!(s["hotkeys"]["detail"]["region"], "ok");
+    assert_eq!(s["hotkeys"]["status"], "partial");
+    assert_eq!(s["hotkeys"]["translate"], "Ctrl+Alt+Shift+5", "the config asks for the taken combination");
+    assert_eq!(s["hotkeys"]["active"]["translate"], "Ctrl+Alt+Shift+6", "the old binding stays");
+    let until = Instant::now() + Duration::from_secs(5);
+    while !app.log_text().contains("cannot register the hotkey") && Instant::now() < until {
+        sleep(Duration::from_millis(100));
+    }
+    let log = app.log_text();
+    let line = log.lines().find(|l| l.contains("cannot register the hotkey")).unwrap_or_else(|| panic!("no clash line in the log:\n{}", app.log_tail()));
+    println!("[log] {line}");
+    let s = trigger(&app, KEY_6);
+    assert_eq!(s["phase"], "shown", "the old binding still works: {s:#}");
+    hide_and_wait(&app);
+
+    // The other app lets go and the file is saved again: the new combination is taken.
+    drop(squat);
+    let g = app.generation();
+    app.write_config(clash, "auto_hide_s = 0", "");
+    let s = app.wait_applied(g);
+    assert_eq!(s["hotkeys"]["status"], "ok", "{}", s["hotkeys"]);
+    assert_eq!(s["hotkeys"]["active"]["translate"], "Ctrl+Alt+Shift+5");
+    let s = trigger(&app, KEY_5);
+    assert_eq!(s["phase"], "shown");
+    hide_and_wait(&app);
 }

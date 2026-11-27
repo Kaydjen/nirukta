@@ -56,6 +56,8 @@ pub struct PopupInfo {
     pub frames: u64,
     /// Whether Esc is grabbed globally (only while the popup is up).
     pub esc_grabbed: bool,
+    /// Glass opacity the popup was built with.
+    pub opacity: f32,
     /// What the popup says when it shows an error.
     pub error: Option<ErrorText>,
 }
@@ -268,6 +270,7 @@ impl PopupWin {
             caret_at: 0.0,
             start: Instant::now(),
         });
+        self.info.opacity = self.cfg.opacity;
         self.info.capture_ms = capture_ms;
         self.info.blur_ms = blur_ms;
         self.scene.invalidate();

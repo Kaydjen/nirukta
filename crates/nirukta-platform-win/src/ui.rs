@@ -77,6 +77,8 @@ pub struct HotkeyStatus {
     pub hotkey: String,
     /// `None` when registered, else the system's reason (e.g. already taken).
     pub error: Option<String>,
+    /// The combination currently bound to `mode` (the previous one when `hotkey` was refused).
+    pub active: Option<String>,
 }
 
 enum Cmd {
@@ -214,10 +216,17 @@ impl Drop for Ui {
     }
 }
 
+/// A hotkey bound on the hidden window.
+struct Bound {
+    id: i32,
+    mode: Mode,
+    hotkey: String,
+}
+
 struct Inner {
     popup: PopupWin,
     pending_source: Option<String>,
-    registered: Vec<(i32, Mode)>,
+    registered: Vec<Bound>,
     esc_registered: bool,
     timer_ms: u32,
     /// Error the popup is showing (for the error button).
@@ -347,7 +356,7 @@ unsafe extern "system" fn main_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
                 if id == ESC_ID {
                     hide_popup(st);
                     let _ = st.events.send(UiEvent::Dismissed);
-                } else if let Some(&(_, mode)) = inner(st).registered.iter().find(|(i, _)| *i == id) {
+                } else if let Some(mode) = inner(st).registered.iter().find(|b| b.id == id).map(|b| b.mode) {
                     let foreground = GetForegroundWindow().0 as isize;
                     let _ = st.events.send(UiEvent::Hotkey { mode, foreground });
                 }
@@ -529,40 +538,78 @@ fn drain(st: &State) {
 
 fn unregister_all(st: &State) {
     let mut inner = inner(st);
-    for (id, _) in inner.registered.drain(..) {
+    for b in inner.registered.drain(..) {
         // SAFETY: ids were registered on this window.
         unsafe {
-            let _ = UnregisterHotKey(Some(hwnd(st.main.get())), id);
+            let _ = UnregisterHotKey(Some(hwnd(st.main.get())), b.id);
         }
     }
 }
 
+fn modifier_flags(hk: &nirukta_core::Hotkey) -> windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS {
+    let m = hk.modifiers;
+    let mut mods = MOD_NOREPEAT;
+    for (on, flag) in [(m.ctrl, MOD_CONTROL), (m.alt, MOD_ALT), (m.shift, MOD_SHIFT), (m.win, MOD_WIN)] {
+        if on {
+            mods |= flag;
+        }
+    }
+    mods
+}
+
+/// Binds the three hotkeys. Only the ones that changed are touched; when a new
+/// combination is refused (taken by another app) the previous one stays bound.
 fn register_all(st: &State, keys: &ParsedHotkeys) -> Vec<HotkeyStatus> {
-    unregister_all(st);
-    let mut out = vec![];
-    for (i, mode) in [Mode::Translate, Mode::Region, Mode::Proofread].into_iter().enumerate() {
-        let hk = keys.get(mode);
-        let m = hk.modifiers;
-        let mut mods = MOD_NOREPEAT;
-        for (on, flag) in [(m.ctrl, MOD_CONTROL), (m.alt, MOD_ALT), (m.shift, MOD_SHIFT), (m.win, MOD_WIN)] {
-            if on {
-                mods |= flag;
+    let main = hwnd(st.main.get());
+    let modes = [Mode::Translate, Mode::Region, Mode::Proofread];
+    // Release the changed ones first so that two hotkeys can swap their combinations.
+    let mut previous: Vec<Bound> = vec![];
+    {
+        let mut inn = inner(st);
+        for mode in modes {
+            let want = keys.get(mode).to_string();
+            if let Some(pos) = inn.registered.iter().position(|b| b.mode == mode && b.hotkey != want) {
+                let b = inn.registered.remove(pos);
+                // SAFETY: the id was registered on this window.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(main), b.id);
+                }
+                previous.push(b);
             }
         }
+    }
+    let mut out = vec![];
+    for (i, mode) in modes.into_iter().enumerate() {
+        let hk = keys.get(mode);
+        let name = hk.to_string();
         let id = i as i32 + 1;
+        if inner(st).registered.iter().any(|b| b.mode == mode) {
+            out.push(HotkeyStatus { mode, hotkey: name.clone(), error: None, active: Some(name) });
+            continue;
+        }
         // SAFETY: registers on our hidden window, from its own thread.
-        let res = unsafe { RegisterHotKey(Some(hwnd(st.main.get())), id, mods, u32::from(hk.key.vk())) };
-        let error = match res {
+        let res = unsafe { RegisterHotKey(Some(main), id, modifier_flags(hk), u32::from(hk.key.vk())) };
+        match res {
             Ok(()) => {
-                inner(st).registered.push((id, mode));
-                None
+                inner(st).registered.push(Bound { id, mode, hotkey: name.clone() });
+                out.push(HotkeyStatus { mode, hotkey: name.clone(), error: None, active: Some(name) });
             }
             Err(e) => {
-                tracing::warn!(?mode, hotkey = %hk, "cannot register the hotkey: {e}");
-                Some(e.message())
+                let mut active = None;
+                if let Some(old) = previous.iter().find(|b| b.mode == mode)
+                    && let Ok(old_key) = old.hotkey.parse::<nirukta_core::Hotkey>()
+                {
+                    // SAFETY: as above; the old combination was ours a moment ago.
+                    let back = unsafe { RegisterHotKey(Some(main), id, modifier_flags(&old_key), u32::from(old_key.key.vk())) };
+                    if back.is_ok() {
+                        inner(st).registered.push(Bound { id, mode, hotkey: old.hotkey.clone() });
+                        active = Some(old.hotkey.clone());
+                    }
+                }
+                tracing::warn!(?mode, hotkey = %name, kept = ?active, "cannot register the hotkey: {}", e.message());
+                out.push(HotkeyStatus { mode, hotkey: name, error: Some(e.message()), active });
             }
-        };
-        out.push(HotkeyStatus { mode, hotkey: hk.to_string(), error });
+        }
     }
     out
 }

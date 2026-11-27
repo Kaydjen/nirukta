@@ -532,7 +532,7 @@ impl Shared {
         }
     }
 
-    fn hotkey_state(&self, cfg: &Config) -> Value {
+    fn hotkey_state(&self, cfg: &Config, esc_grabbed: bool) -> Value {
         let statuses = lock(&self.hotkeys);
         let failed = statuses.iter().filter(|s| s.error.is_some()).count();
         let status = match (statuses.len(), failed) {
@@ -551,6 +551,7 @@ impl Shared {
         json!({
             "status": status,
             "detail": detail,
+            "esc_grabbed": esc_grabbed,
             "translate": cfg.hotkeys.translate,
             "region": cfg.hotkeys.region,
             "proofread": cfg.hotkeys.proofread,
@@ -628,7 +629,8 @@ impl Shared {
             "config_error": store.last_error(),
             "popup_corner": cfg.popup.corner,
             "target_lang": cfg.language.target,
-            "hotkeys": self.hotkey_state(cfg),
+            "hotkeys": self.hotkey_state(cfg, info.as_ref().is_some_and(|i| i.esc_grabbed)),
+            "error_view": info.as_ref().and_then(|i| i.error.as_ref()).map(|e| json!({"title": e.title, "body": e.body, "button": e.button})),
         })
     }
 }

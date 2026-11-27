@@ -614,6 +614,7 @@ fn begin_show(st: &State, mode: Mode) {
             tracing::warn!("Esc is taken by another app; the popup cannot be closed with it");
         }
     }
+    inn.popup.info.esc_grabbed = inn.esc_registered;
 }
 
 fn hide_popup(st: &State) {
@@ -629,6 +630,9 @@ fn hide_popup(st: &State) {
         }
         inn.esc_registered = false;
     }
+    inn.popup.info.esc_grabbed = false;
+    drop(inn);
+    publish(st);
 }
 
 fn tray_data(window: HWND) -> NOTIFYICONDATAW {

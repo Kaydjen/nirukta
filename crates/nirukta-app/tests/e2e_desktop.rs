@@ -16,7 +16,7 @@ use nirukta_platform_win::clipboard::{Clipboard, Snapshot};
 use nirukta_platform_win::foreground_window;
 use nirukta_core::platform::{Rect, ScreenSnapshot};
 use nirukta_platform_win::WinSnapshot;
-use nirukta_platform_win::input::{self, VK_CONTROL, VK_ESCAPE, VK_F24, VK_MENU, VK_SHIFT};
+use nirukta_platform_win::input::{self, VK_CONTROL, VK_END, VK_ESCAPE, VK_F24, VK_MENU, VK_SHIFT};
 use serde_json::{Value, json};
 use windows::ApplicationModel::DataTransfer::{Clipboard as WinClipboard, ClipboardHistoryItemsResultStatus};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -360,6 +360,21 @@ impl Drop for Edge {
 
 // ---------------------------------------------------------------- nirukta + mock
 
+const DEFAULT_KEYS: [&str; 3] = ["Ctrl+Alt+Shift+7", "Ctrl+Alt+Shift+8", "Ctrl+Alt+Shift+9"];
+
+/// A full config file for the test instance: hotkeys `[translate, region, proofread]`,
+/// extra `[popup]` lines and an optional `models` line of `[engine]`.
+fn render_config(hotkeys: [&str; 3], popup_toml: &str, endpoint: &str, keys: &Path, models_toml: &str) -> String {
+    let [translate, region, proofread] = hotkeys;
+    let keys = keys.display();
+    format!(
+        "[hotkeys]\ntranslate = \"{translate}\"\nregion = \"{region}\"\nproofread = \"{proofread}\"\n\n\
+         [popup]\n{popup_toml}\n\n\
+         [engine]\nendpoint = \"{endpoint}\"\nkeys_file = '{keys}'\ntimeout_s = 10\n{models_toml}\n\n\
+         [log]\nlevel = \"debug\"\n"
+    )
+}
+
 struct App {
     _mock: MockServer,
     _rt: tokio::runtime::Runtime,
@@ -377,6 +392,11 @@ impl App {
 
     /// `popup_toml`: extra lines of the `[popup]` table.
     fn start_cfg(proofread_answer: Option<&str>, popup_toml: &str) -> App {
+        Self::start_full(proofread_answer, popup_toml, None)
+    }
+
+    /// `endpoint`: replaces the mock's URL in the config (e.g. a closed port).
+    fn start_full(proofread_answer: Option<&str>, popup_toml: &str, endpoint: Option<&str>) -> App {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let mock = rt.block_on(MockServer::start(0)).expect("mock server");
         let mut script = Script { chunk_delay_ms: 5, ..Script::default() };
@@ -389,16 +409,8 @@ impl App {
         let keys = dir.path().join("keys.json");
         std::fs::write(&keys, json!({"keys": ["fake-key-one", "fake-key-two"]}).to_string()).unwrap();
         let config = dir.path().join("config.toml");
-        std::fs::write(
-            &config,
-            format!(
-                "[hotkeys]\ntranslate = \"Ctrl+Alt+Shift+7\"\nregion = \"Ctrl+Alt+Shift+8\"\nproofread = \"Ctrl+Alt+Shift+9\"\n\n\
-                 [popup]\n{popup_toml}\n\n[engine]\nendpoint = \"{}\"\nkeys_file = '{}'\ntimeout_s = 10\n\n[log]\nlevel = \"debug\"\n",
-                mock.url(),
-                keys.display()
-            ),
-        )
-        .unwrap();
+        let endpoint = endpoint.map_or_else(|| mock.url(), String::from);
+        std::fs::write(&config, render_config(DEFAULT_KEYS, popup_toml, &endpoint, &keys, "")).unwrap();
         let instance = format!("e2e{}", std::process::id());
         let child = Command::new(BIN)
             .arg("--config")
@@ -1277,4 +1289,216 @@ fn l_owner_shots() {
     assert_eq!(s["popup"]["visible_groups"].as_array().unwrap().len(), 3, "{}", s["popup"]);
     shot_to(&app, "bars-always");
     app.cli("hide");
+}
+
+// ---------------------------------------------------------------- error states and hot reload
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+
+/// Holds a global hotkey like another application would, until dropped.
+struct Squatter {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Squatter {
+    /// `Err` with the system's reason when the combination is not free.
+    fn take(mods: HOT_KEY_MODIFIERS, vk: u16) -> Result<Squatter, String> {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: the hotkey belongs to this thread and is released on it.
+            let res = unsafe { RegisterHotKey(None, 77, mods, u32::from(vk)) };
+            let ok = res.is_ok();
+            let _ = ready_tx.send(res.map_err(|e| e.message()));
+            if ok {
+                let _ = stop_rx.recv();
+                // SAFETY: registered above on this thread.
+                unsafe {
+                    let _ = UnregisterHotKey(None, 77);
+                }
+            }
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(3)).expect("hotkey thread") {
+            Ok(()) => Ok(Squatter { stop: Some(stop_tx), thread: Some(thread) }),
+            Err(e) => {
+                let _ = thread.join();
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Squatter {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Presses `key`; waits for the run to end and the popup (result or error) to be up.
+fn trigger(app: &App, key: u16) -> Value {
+    park_cursor();
+    press_hotkey(key);
+    app.wait_for("run ended", 40, |s| matches!(s["phase"].as_str(), Some("shown" | "error")));
+    app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    sleep(Duration::from_millis(250));
+    app.state()
+}
+
+fn hide_and_wait(app: &App) {
+    app.cli("hide");
+    app.wait_for("popup hidden", 5, |s| s["popup_visible"] == false && s["phase"] == "idle");
+}
+
+fn rule_all(action: nirukta_mock::Action) -> Script {
+    Script {
+        rules: vec![nirukta_mock::Rule { model: None, key: None, mode: None, times: None, action }],
+        ..Script::default()
+    }
+}
+
+/// The state shows the failure kind, the words the popup displays and the button label.
+fn assert_error_state(s: &Value, kind: &str, title: &str, button: &str) {
+    assert_eq!(s["phase"], "error", "{s:#}");
+    assert_eq!(s["last_error"], kind, "{s:#}");
+    assert_eq!(s["popup"]["shown"], true, "the error must be visible in the popup");
+    let view = &s["error_view"];
+    assert_eq!(view["title"], title, "{s:#}");
+    assert!(view["body"].as_str().is_some_and(|b| b.len() > 20), "error text missing: {view}");
+    assert_eq!(view["button"], button, "{s:#}");
+}
+
+fn esc_tap() {
+    input::key(VK_ESCAPE, false);
+    sleep(Duration::from_millis(30));
+    input::key(VK_ESCAPE, true);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn m_error_quota_on_all_keys() {
+    preflight();
+    let app = App::start(None);
+    app._mock.set_script(rule_all(nirukta_mock::Action::RateDay));
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_m_{}.txt", nonce()), "some text to translate");
+    notepad.select_all();
+    let s = trigger(&app, KEY_7);
+    assert_error_state(&s, "quota_all_keys", "Daily limit reached on all models", "Open config");
+    assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)), "focus stays in the host window");
+    let tried = app._mock.requests();
+    assert_eq!(tried.len(), 6, "every key of every model is tried once: {tried:?}");
+    hide_and_wait(&app);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn n_error_network() {
+    preflight();
+    // 1. the engine endpoint points at a port nobody listens on
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    {
+        let app = App::start_full(None, "", Some(&format!("http://127.0.0.1:{closed}")));
+        let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_n1_{}.txt", nonce()), "some text to translate");
+        notepad.select_all();
+        let s = trigger(&app, KEY_7);
+        assert_error_state(&s, "network", "No connection", "Try again");
+        assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)));
+        hide_and_wait(&app);
+    }
+    // 2. the server drops the connection
+    let app = App::start(None);
+    app._mock.set_script(rule_all(nirukta_mock::Action::Drop));
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_n2_{}.txt", nonce()), "some text to translate");
+    notepad.select_all();
+    let s = trigger(&app, KEY_7);
+    assert_error_state(&s, "network", "No connection", "Try again");
+    assert!(!app._mock.requests().is_empty(), "the request reached the mock before it dropped");
+    hide_and_wait(&app);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn o_error_no_selection() {
+    preflight();
+    let app = App::start(None);
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_o_{}.txt", nonce()), "text that nobody selects");
+    // Caret to the end of the text: nothing is selected.
+    input::key(VK_END, false);
+    input::key(VK_END, true);
+    sleep(Duration::from_millis(150));
+    let sentinel = sentinel();
+    app.clipboard.set_text(&sentinel).unwrap();
+    let before = app.clipboard.snapshot().unwrap();
+
+    let s = trigger(&app, KEY_7);
+    assert_error_state(&s, "no_selection", "Nothing selected", "");
+    assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)));
+    assert!(s["last_text"].is_null(), "no text was read");
+    assert!(app._mock.requests().is_empty(), "nothing is sent to the engine");
+    let after = app.clipboard.snapshot().unwrap();
+    assert_eq!(after.items, before.items, "the clipboard is restored after the empty copy");
+    assert_eq!(after.unicode_bytes(), before.unicode_bytes());
+    assert_eq!(notepad.text(), "text that nobody selects");
+    hide_and_wait(&app);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn p_error_unreadable_region() {
+    preflight();
+    let app = App::start(None);
+    let reply = app.cli("region 300,300,4,4");
+    assert_eq!(reply["ok"], true, "{reply}");
+    app.wait_for("run ended", 20, |s| matches!(s["phase"].as_str(), Some("shown" | "error")));
+    let s = app.wait_for("popup visible", 5, |s| s["popup"]["shown"] == true);
+    assert_error_state(&s, "unreadable_region", "Cannot read the region", "Try again");
+    assert_eq!(s["region_rect"]["w"], 4);
+    assert!(app._mock.requests().is_empty(), "a 4x4 region is never sent");
+    hide_and_wait(&app);
+}
+
+/// Whether the test process can take Esc as a global hotkey right now (nobody else holds it).
+fn esc_is_free() -> bool {
+    Squatter::take(MOD_NOREPEAT, VK_ESCAPE).is_ok()
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn q_esc_closes_the_popup() {
+    preflight();
+    let app = App::start(None);
+    let s0 = app.state();
+    assert_eq!(s0["hotkeys"]["esc_grabbed"], false, "Esc is not grabbed while no popup is up");
+    assert!(esc_is_free(), "Esc must stay free for other apps while the popup is hidden");
+
+    let text = format!("Esc test paragraph {}", nonce());
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_q_{}.txt", nonce()), &text);
+    notepad.select_all();
+    let s = trigger(&app, KEY_7);
+    assert_eq!(s["phase"], "shown", "{s:#}");
+    assert_eq!(s["hotkeys"]["esc_grabbed"], true, "Esc is grabbed while the popup is up");
+    assert!(!esc_is_free(), "nirukta holds Esc while the popup is up");
+    assert_eq!(foreground_window() as i64, raw(notepad.hwnd));
+
+    esc_tap();
+    let s = app.wait_for("closed by Esc", 5, |s| s["popup_visible"] == false && s["phase"] == "idle");
+    assert_eq!(s["hotkeys"]["esc_grabbed"], false, "Esc is released after the popup closed");
+    assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)), "focus stays in Notepad");
+    assert!(esc_is_free(), "Esc is free again");
+
+    // An error popup closes the same way.
+    app._mock.set_script(rule_all(nirukta_mock::Action::RateDay));
+    let s = trigger(&app, KEY_7);
+    assert_eq!(s["phase"], "error");
+    assert_eq!(s["hotkeys"]["esc_grabbed"], true);
+    esc_tap();
+    let s = app.wait_for("error closed by Esc", 5, |s| s["popup_visible"] == false && s["phase"] == "idle");
+    assert_eq!(s["hotkeys"]["esc_grabbed"], false);
+    assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)));
 }

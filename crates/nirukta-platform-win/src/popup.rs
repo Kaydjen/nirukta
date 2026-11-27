@@ -54,6 +54,19 @@ pub struct PopupInfo {
     pub frame_ms: f64,
     pub show_ms: f64,
     pub frames: u64,
+    /// Whether Esc is grabbed globally (only while the popup is up).
+    pub esc_grabbed: bool,
+    /// What the popup says when it shows an error.
+    pub error: Option<ErrorText>,
+}
+
+/// The visible words of an error card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorText {
+    pub title: String,
+    pub body: String,
+    /// Label of the one button; empty = none.
+    pub button: String,
 }
 
 struct Dib {
@@ -282,6 +295,7 @@ impl PopupWin {
         self.info.card = None;
         self.info.groups.clear();
         self.info.group_t = [0.0; 3];
+        self.info.error = None;
     }
 
     pub fn apply(&mut self, event: &AnswerEvent) {
@@ -367,6 +381,11 @@ impl PopupWin {
         let card = a.frame.card(a.card_h);
         let s = a.scale;
         self.info.shown = true;
+        self.info.error = a
+            .view
+            .error
+            .as_ref()
+            .map(|e| ErrorText { title: e.title.into(), body: e.body.into(), button: e.button.into() });
         self.info.scale = s;
         self.info.window = Some(a.win);
         self.info.work = Some(a.work);

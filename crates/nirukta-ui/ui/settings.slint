@@ -1,0 +1,618 @@
+// The settings window: a normal dark window in the owner's style (black, one red accent, Lifted
+// depth). Everything it shows comes from the host; every user action goes back through a callback.
+// All lengths are logical px.
+
+export struct Widget {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+}
+
+// One slider: hard range, recommended range (the bright part of the track) and the current value.
+export struct Rng {
+    label: string,
+    min: float,
+    lo: float,
+    hi: float,
+    max: float,
+    step: float,
+    unit: string,
+    value: float,
+}
+
+export struct Lang {
+    code: string,
+    name: string,
+    selected: bool,
+}
+
+global Pal {
+    out property <color> bg: #0b0b0b;
+    out property <color> nav: #101010;
+    out property <color> raised: #1e1e1e;
+    out property <color> raised-hover: #272727;
+    out property <color> inset: #070707;
+    out property <color> bright: #f4f4f4;
+    out property <color> text: #dedede;
+    out property <color> dim: #8a8a8a;
+    out property <color> faint: #5a5a5a;
+    out property <color> red: #e5383b;
+    out property <color> red-hover: #ef4b4e;
+    out property <color> hair: #ffffff14;
+}
+
+// A raised text button.
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <bool> on: false;
+    in property <bool> disabled: false;
+    callback clicked();
+    height: 30px;
+    border-radius: 7px;
+    background: root.on ? #3d3d3d : (ta.has-hover && !root.disabled ? Pal.raised-hover : Pal.raised);
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        x: 7px;
+        width: parent.width - 14px;
+        background: Pal.hair;
+    }
+    Text {
+        text: root.label;
+        color: root.disabled ? Pal.faint : (root.on ? Pal.bright : Pal.text);
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => {
+            if (!root.disabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// A small square icon button (move up, move down, remove).
+component IconBtn inherits Rectangle {
+    in property <string> path;
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: ta.has-hover ? #ffffff14 : transparent;
+    Path {
+        width: 14px;
+        height: 14px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.path;
+        stroke: ta.has-hover ? Pal.bright : Pal.dim;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// An inset (darker) field.
+component Inset inherits Rectangle {
+    height: 30px;
+    border-radius: 7px;
+    background: Pal.inset;
+    border-width: 1px;
+    border-color: #ffffff0a;
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        x: 7px;
+        width: parent.width - 14px;
+        background: #00000099;
+    }
+    @children
+}
+
+// A text field. `edited` fires on every change, `accepted` on Enter.
+component TextField inherits Inset {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    callback edited(string);
+    callback accepted();
+    public function focus-field() {
+        input.focus();
+    }
+    if input.text == "": Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.placeholder;
+        color: Pal.faint;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        color: Pal.text;
+        font-size: 13px;
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: #ffffff33;
+        selection-foreground-color: #ffffff;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+    }
+}
+
+component Toggle inherits Rectangle {
+    in property <bool> on;
+    callback toggled(bool);
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.on ? Pal.text : #2e2e2e;
+    border-width: 1px;
+    border-color: #ffffff0f;
+    Rectangle {
+        x: root.on ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.on ? #0b0b0b : Pal.dim;
+        animate x { duration: 160ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    }
+    TouchArea {
+        clicked => { root.toggled(!root.on); }
+    }
+}
+
+// A slider with a two-tone track: the recommended part bright, the rest dim. The thumb may sit anywhere in
+// the hard range; the number turns dim outside the recommended part.
+component RangeRow inherits Rectangle {
+    in property <string> label;
+    in property <float> min;
+    in property <float> lo;
+    in property <float> hi;
+    in property <float> max;
+    in property <float> step;
+    in property <string> unit;
+    in property <float> value;
+    in property <string> zero-text;
+    out property <Widget> track-rect: { x: ta.absolute-position.x, y: ta.absolute-position.y, w: ta.width, h: ta.height };
+    callback edited(float);
+    property <bool> inside: root.value >= root.lo && root.value <= root.hi;
+    property <length> tw: ta.width;
+    pure function frac(v: float) -> float {
+        return (clamp(v, root.min, root.max) - root.min) / (root.max - root.min);
+    }
+    height: 40px;
+    Text {
+        x: 0px;
+        width: 150px;
+        height: parent.height;
+        text: root.label;
+        color: Pal.text;
+        vertical-alignment: center;
+    }
+    // track
+    Rectangle {
+        x: 164px;
+        y: parent.height / 2 - 2px;
+        width: 290px;
+        height: 4px;
+        border-radius: 2px;
+        background: Pal.faint;
+        Rectangle {
+            x: parent.width * root.frac(root.lo);
+            width: parent.width * (root.frac(root.hi) - root.frac(root.lo));
+            height: parent.height;
+            border-radius: 2px;
+            background: #dedede;
+        }
+    }
+    // thumb
+    Rectangle {
+        x: 164px + 290px * root.frac(root.value) - 7px;
+        y: parent.height / 2 - 7px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Pal.bright;
+        border-width: 1px;
+        border-color: #00000080;
+    }
+    ta := TouchArea {
+        x: 164px;
+        width: 290px;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.edited(root.min + self.mouse-x / self.width * (root.max - root.min));
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.edited(root.min + self.mouse-x / self.width * (root.max - root.min));
+            }
+        }
+    }
+    Text {
+        x: 470px;
+        width: 100px;
+        height: parent.height;
+        text: (root.value == 0 && root.zero-text != "") ? root.zero-text : "\{Math.round(root.value)} \{root.unit}";
+        color: root.inside ? Pal.bright : Pal.faint;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+}
+
+// A hotkey capture field: click, press a combination. A problem shows below in plain words.
+component HkRow inherits Rectangle {
+    in property <string> label;
+    in property <string> combo;
+    in property <string> problem;
+    in property <bool> capturing;
+    out property <Widget> field-rect: { x: ta.absolute-position.x, y: ta.absolute-position.y, w: ta.width, h: ta.height };
+    callback begin();
+    height: 58px;
+    Text {
+        x: 0px;
+        y: 0px;
+        width: 200px;
+        height: 34px;
+        text: root.label;
+        color: Pal.text;
+        vertical-alignment: center;
+    }
+    Inset {
+        x: 220px;
+        y: 2px;
+        width: 220px;
+        height: 30px;
+        border-color: root.capturing ? Pal.red : (root.problem != "" ? #e5383b80 : #ffffff0a);
+        Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: root.capturing ? "Press a combination\u{2026}" : root.combo;
+            color: root.capturing ? Pal.dim : Pal.bright;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        x: 220px;
+        y: 2px;
+        width: 220px;
+        height: 30px;
+        clicked => { root.begin(); }
+    }
+    if root.problem != "": Text {
+        x: 220px;
+        y: 36px;
+        width: 340px;
+        text: root.problem;
+        color: Pal.red;
+        font-size: 11px;
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    callback clicked();
+    height: 34px;
+    border-radius: 7px;
+    background: root.on ? #242424 : (ta.has-hover ? #181818 : transparent);
+    Text {
+        x: 14px;
+        text: root.label;
+        color: root.on ? Pal.bright : (ta.has-hover ? Pal.text : Pal.dim);
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsScene inherits Window {
+    background: Pal.bg;
+    default-font-size: 13px;
+    default-font-family: "Segoe UI";
+
+    in-out property <int> page: 0;
+
+    // hotkeys
+    in property <string> hk0;
+    in property <string> hk1;
+    in property <string> hk2;
+    in property <string> hk-err0;
+    in property <string> hk-err1;
+    in property <string> hk-err2;
+    in property <int> capture: -1;
+    // popup
+    in property <int> corner: 3;
+    in property <int> layout: 0;
+    in property <bool> bars: false;
+    // sliders: opacity, width, height, margin | reveal, hide, anim, auto-hide | timeout
+    in-out property <[Rng]> ranges;
+    // language
+    in property <[Lang]> langs;
+    // engine
+    in property <[string]> models;
+    in-out property <string> model-err;
+    in property <int> thinking: 0;
+    in-out property <string> keys-path;
+
+    callback page-picked(int);
+    callback capture-begin(int);
+    callback corner-picked(int);
+    callback layout-picked(int);
+    callback bars-toggled(bool);
+    callback range-edited(int, float);
+    callback lang-picked(int);
+    callback model-up(int);
+    callback model-down(int);
+    callback model-remove(int);
+    callback model-add(string);
+    callback thinking-picked(int);
+    callback keys-edited(string);
+    callback browse();
+    callback reset(int);
+
+    // geometry the host reads (window coordinates)
+    out property <Widget> w-nav0: { x: nav0.absolute-position.x, y: nav0.absolute-position.y, w: nav0.width, h: nav0.height };
+    out property <Widget> w-nav1: { x: nav1.absolute-position.x, y: nav1.absolute-position.y, w: nav1.width, h: nav1.height };
+    out property <Widget> w-nav2: { x: nav2.absolute-position.x, y: nav2.absolute-position.y, w: nav2.width, h: nav2.height };
+    out property <Widget> w-nav3: { x: nav3.absolute-position.x, y: nav3.absolute-position.y, w: nav3.width, h: nav3.height };
+    out property <Widget> w-nav4: { x: nav4.absolute-position.x, y: nav4.absolute-position.y, w: nav4.width, h: nav4.height };
+    out property <Widget> w-reset: { x: reset-btn.absolute-position.x, y: reset-btn.absolute-position.y, w: reset-btn.width, h: reset-btn.height };
+    out property <Widget> w-hk0: hr0.field-rect;
+    out property <Widget> w-hk1: hr1.field-rect;
+    out property <Widget> w-hk2: hr2.field-rect;
+    out property <Widget> w-c0: { x: c0.absolute-position.x, y: c0.absolute-position.y, w: c0.width, h: c0.height };
+    out property <Widget> w-c1: { x: c1.absolute-position.x, y: c1.absolute-position.y, w: c1.width, h: c1.height };
+    out property <Widget> w-c2: { x: c2.absolute-position.x, y: c2.absolute-position.y, w: c2.width, h: c2.height };
+    out property <Widget> w-c3: { x: c3.absolute-position.x, y: c3.absolute-position.y, w: c3.width, h: c3.height };
+    out property <Widget> w-l0: { x: l0.absolute-position.x, y: l0.absolute-position.y, w: l0.width, h: l0.height };
+    out property <Widget> w-l1: { x: l1.absolute-position.x, y: l1.absolute-position.y, w: l1.width, h: l1.height };
+    out property <Widget> w-l2: { x: l2.absolute-position.x, y: l2.absolute-position.y, w: l2.width, h: l2.height };
+    out property <Widget> w-l3: { x: l3.absolute-position.x, y: l3.absolute-position.y, w: l3.width, h: l3.height };
+    out property <Widget> w-bars: { x: bars-toggle.absolute-position.x, y: bars-toggle.absolute-position.y, w: bars-toggle.width, h: bars-toggle.height };
+    out property <Widget> w-s0: s0.track-rect;
+    out property <Widget> w-s1: s1.track-rect;
+    out property <Widget> w-s2: s2.track-rect;
+    out property <Widget> w-s3: s3.track-rect;
+    out property <Widget> w-s4: s4.track-rect;
+    out property <Widget> w-s5: s5.track-rect;
+    out property <Widget> w-s6: s6.track-rect;
+    out property <Widget> w-s7: s7.track-rect;
+    out property <Widget> w-s8: s8.track-rect;
+    out property <Widget> w-lang-list: { x: lang-list.absolute-position.x, y: lang-list.absolute-position.y, w: lang-list.width, h: lang-list.height };
+    out property <Widget> w-models-list: { x: models-list.absolute-position.x, y: models-list.absolute-position.y, w: models-list.width, h: models-list.height };
+    out property <Widget> w-model-input: { x: model-input.absolute-position.x, y: model-input.absolute-position.y, w: model-input.width, h: model-input.height };
+    out property <Widget> w-model-add: { x: model-add-btn.absolute-position.x, y: model-add-btn.absolute-position.y, w: model-add-btn.width, h: model-add-btn.height };
+    out property <Widget> w-t0: { x: t0.absolute-position.x, y: t0.absolute-position.y, w: t0.width, h: t0.height };
+    out property <Widget> w-t1: { x: t1.absolute-position.x, y: t1.absolute-position.y, w: t1.width, h: t1.height };
+    out property <Widget> w-t2: { x: t2.absolute-position.x, y: t2.absolute-position.y, w: t2.width, h: t2.height };
+    out property <Widget> w-t3: { x: t3.absolute-position.x, y: t3.absolute-position.y, w: t3.width, h: t3.height };
+    out property <Widget> w-keys-field: { x: keys-field.absolute-position.x, y: keys-field.absolute-position.y, w: keys-field.width, h: keys-field.height };
+    out property <Widget> w-keys-browse: { x: keys-browse.absolute-position.x, y: keys-browse.absolute-position.y, w: keys-browse.width, h: keys-browse.height };
+
+    public function clear-text-focus() {
+        model-input.text = "";
+    }
+
+    // ---- navigation
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 168px;
+        height: parent.height;
+        background: Pal.nav;
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Pal.hair;
+        }
+        nav0 := NavItem { x: 10px; y: 16px; width: 148px; label: "Hotkeys"; on: root.page == 0; clicked => { root.page-picked(0); } }
+        nav1 := NavItem { x: 10px; y: 54px; width: 148px; label: "Popup"; on: root.page == 1; clicked => { root.page-picked(1); } }
+        nav2 := NavItem { x: 10px; y: 92px; width: 148px; label: "Motion"; on: root.page == 2; clicked => { root.page-picked(2); } }
+        nav3 := NavItem { x: 10px; y: 130px; width: 148px; label: "Language"; on: root.page == 3; clicked => { root.page-picked(3); } }
+        nav4 := NavItem { x: 10px; y: 168px; width: 148px; label: "Engine"; on: root.page == 4; clicked => { root.page-picked(4); } }
+    }
+
+    // ---- pages
+    Rectangle {
+        x: 168px;
+        y: 0px;
+        width: parent.width - 168px;
+        height: parent.height;
+
+        Text {
+            x: 28px;
+            y: 20px;
+            font-size: 14px;
+            font-weight: 600;
+            color: Pal.bright;
+            text: root.page == 0 ? "Hotkeys" : (root.page == 1 ? "Popup" : (root.page == 2 ? "Motion" : (root.page == 3 ? "Language" : "Engine")));
+        }
+
+        // hotkeys
+        Rectangle {
+            visible: root.page == 0;
+            x: 28px;
+            y: 64px;
+            width: 580px;
+            hr0 := HkRow { y: 0px; width: parent.width; label: "Translate selection"; combo: root.hk0; problem: root.hk-err0; capturing: root.capture == 0; begin => { root.capture-begin(0); } }
+            hr1 := HkRow { y: 64px; width: parent.width; label: "Translate screen region"; combo: root.hk1; problem: root.hk-err1; capturing: root.capture == 1; begin => { root.capture-begin(1); } }
+            hr2 := HkRow { y: 128px; width: parent.width; label: "Proofread selection"; combo: root.hk2; problem: root.hk-err2; capturing: root.capture == 2; begin => { root.capture-begin(2); } }
+        }
+
+        // popup
+        Rectangle {
+            visible: root.page == 1;
+            x: 28px;
+            y: 64px;
+            width: 580px;
+            Text { x: 0px; y: 0px; height: 30px; text: "Corner"; color: Pal.text; vertical-alignment: center; }
+            Inset {
+                x: 164px;
+                y: 0px;
+                width: 200px;
+                height: 116px;
+                border-radius: 9px;
+            }
+            c0 := Rectangle { x: 172px; y: 8px; width: 38px; height: 24px; border-radius: 5px; background: root.corner == 0 ? Pal.text : (t-c0.has-hover ? Pal.faint : #2e2e2e); t-c0 := TouchArea { clicked => { root.corner-picked(0); } } }
+            c1 := Rectangle { x: 164px + 200px - 8px - 38px; y: 8px; width: 38px; height: 24px; border-radius: 5px; background: root.corner == 1 ? Pal.text : (t-c1.has-hover ? Pal.faint : #2e2e2e); t-c1 := TouchArea { clicked => { root.corner-picked(1); } } }
+            c2 := Rectangle { x: 172px; y: 116px - 8px - 24px; width: 38px; height: 24px; border-radius: 5px; background: root.corner == 2 ? Pal.text : (t-c2.has-hover ? Pal.faint : #2e2e2e); t-c2 := TouchArea { clicked => { root.corner-picked(2); } } }
+            c3 := Rectangle { x: 164px + 200px - 8px - 38px; y: 116px - 8px - 24px; width: 38px; height: 24px; border-radius: 5px; background: root.corner == 3 ? Pal.text : (t-c3.has-hover ? Pal.faint : #2e2e2e); t-c3 := TouchArea { clicked => { root.corner-picked(3); } } }
+
+            Text { x: 0px; y: 134px; height: 30px; text: "Side bars"; color: Pal.text; vertical-alignment: center; }
+            l0 := Btn { x: 164px; y: 134px; width: 70px; label: "Default"; on: root.layout == 0; clicked => { root.layout-picked(0); } }
+            l1 := Btn { x: 240px; y: 134px; width: 56px; label: "Left"; on: root.layout == 1; clicked => { root.layout-picked(1); } }
+            l2 := Btn { x: 302px; y: 134px; width: 56px; label: "Right"; on: root.layout == 2; clicked => { root.layout-picked(2); } }
+            l3 := Btn { x: 364px; y: 134px; width: 80px; label: "All right"; on: root.layout == 3; clicked => { root.layout-picked(3); } }
+
+            Text { x: 0px; y: 180px; height: 30px; text: "Bars always visible"; color: Pal.text; vertical-alignment: center; }
+            bars-toggle := Toggle { x: 164px; y: 184px; on: root.bars; toggled(v) => { root.bars-toggled(v); } }
+
+            s0 := RangeRow { y: 226px; width: 580px; label: root.ranges[0].label; min: root.ranges[0].min; lo: root.ranges[0].lo; hi: root.ranges[0].hi; max: root.ranges[0].max; step: root.ranges[0].step; unit: root.ranges[0].unit; value: root.ranges[0].value; edited(v) => { root.range-edited(0, v); } }
+            s1 := RangeRow { y: 270px; width: 580px; label: root.ranges[1].label; min: root.ranges[1].min; lo: root.ranges[1].lo; hi: root.ranges[1].hi; max: root.ranges[1].max; step: root.ranges[1].step; unit: root.ranges[1].unit; value: root.ranges[1].value; edited(v) => { root.range-edited(1, v); } }
+            s2 := RangeRow { y: 314px; width: 580px; label: root.ranges[2].label; min: root.ranges[2].min; lo: root.ranges[2].lo; hi: root.ranges[2].hi; max: root.ranges[2].max; step: root.ranges[2].step; unit: root.ranges[2].unit; value: root.ranges[2].value; edited(v) => { root.range-edited(2, v); } }
+            s3 := RangeRow { y: 358px; width: 580px; label: root.ranges[3].label; min: root.ranges[3].min; lo: root.ranges[3].lo; hi: root.ranges[3].hi; max: root.ranges[3].max; step: root.ranges[3].step; unit: root.ranges[3].unit; value: root.ranges[3].value; edited(v) => { root.range-edited(3, v); } }
+        }
+
+        // motion
+        Rectangle {
+            visible: root.page == 2;
+            x: 28px;
+            y: 64px;
+            width: 580px;
+            s4 := RangeRow { y: 0px; width: 580px; label: root.ranges[4].label; min: root.ranges[4].min; lo: root.ranges[4].lo; hi: root.ranges[4].hi; max: root.ranges[4].max; step: root.ranges[4].step; unit: root.ranges[4].unit; value: root.ranges[4].value; edited(v) => { root.range-edited(4, v); } }
+            s5 := RangeRow { y: 44px; width: 580px; label: root.ranges[5].label; min: root.ranges[5].min; lo: root.ranges[5].lo; hi: root.ranges[5].hi; max: root.ranges[5].max; step: root.ranges[5].step; unit: root.ranges[5].unit; value: root.ranges[5].value; edited(v) => { root.range-edited(5, v); } }
+            s6 := RangeRow { y: 88px; width: 580px; label: root.ranges[6].label; min: root.ranges[6].min; lo: root.ranges[6].lo; hi: root.ranges[6].hi; max: root.ranges[6].max; step: root.ranges[6].step; unit: root.ranges[6].unit; value: root.ranges[6].value; edited(v) => { root.range-edited(6, v); } }
+            s7 := RangeRow { y: 132px; zero-text: "never"; width: 580px; label: root.ranges[7].label; min: root.ranges[7].min; lo: root.ranges[7].lo; hi: root.ranges[7].hi; max: root.ranges[7].max; step: root.ranges[7].step; unit: root.ranges[7].unit; value: root.ranges[7].value; edited(v) => { root.range-edited(7, v); } }
+        }
+
+        // language
+        Rectangle {
+            visible: root.page == 3;
+            x: 28px;
+            y: 64px;
+            width: 580px;
+            Text { x: 0px; y: 0px; height: 30px; text: "Default target language"; color: Pal.text; vertical-alignment: center; }
+            lang-list := Rectangle {
+                x: 0px;
+                y: 40px;
+                width: 360px;
+                height: max(34px, root.langs.length * 34px);
+                for l[i] in root.langs: Rectangle {
+                    y: i * 34px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: l.selected ? #242424 : (lt.has-hover ? #181818 : transparent);
+                    Rectangle {
+                        x: 12px;
+                        y: parent.height / 2 - 3px;
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Pal.bright;
+                        visible: l.selected;
+                    }
+                    Text { x: 30px; text: l.name; color: l.selected ? Pal.bright : Pal.text; vertical-alignment: center; }
+                    Text { x: parent.width - 60px; width: 48px; text: l.code; color: Pal.faint; vertical-alignment: center; horizontal-alignment: right; }
+                    lt := TouchArea { clicked => { root.lang-picked(i); } }
+                }
+            }
+        }
+
+        // engine
+        Rectangle {
+            visible: root.page == 4;
+            x: 28px;
+            y: 64px;
+            width: 580px;
+            Text { x: 0px; y: 0px; height: 20px; text: "Models"; color: Pal.text; vertical-alignment: center; }
+            models-list := Rectangle {
+                x: 0px;
+                y: 28px;
+                width: 580px;
+                height: max(32px, root.models.length * 34px);
+                for m[i] in root.models: Rectangle {
+                    y: i * 34px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: #161616;
+                    Text { x: 12px; width: 20px; text: "\{i + 1}"; color: Pal.faint; vertical-alignment: center; }
+                    Text { x: 36px; width: parent.width - 36px - 100px; text: m; color: Pal.text; vertical-alignment: center; overflow: elide; }
+                    IconBtn { x: parent.width - 94px; y: 3px; path: "M3 10 L8 5 L13 10"; clicked => { root.model-up(i); } }
+                    IconBtn { x: parent.width - 64px; y: 3px; path: "M3 6 L8 11 L13 6"; clicked => { root.model-down(i); } }
+                    IconBtn { x: parent.width - 34px; y: 3px; path: "M4 4 L12 12 M12 4 L4 12"; clicked => { root.model-remove(i); } }
+                }
+            }
+            model-input := TextField {
+                x: 0px;
+                y: 28px + max(32px, root.models.length * 34px) + 6px;
+                width: 440px;
+                placeholder: "Add a model, e.g. gemini-3-flash-preview";
+                edited => { root.model-err = ""; }
+                accepted => { root.model-add(self.text); }
+            }
+            model-add-btn := Btn {
+                x: 450px;
+                y: model-input.y;
+                width: 70px;
+                label: "Add";
+                disabled: model-input.text == "";
+                clicked => { root.model-add(model-input.text); }
+            }
+            if root.model-err != "": Text {
+                x: 0px;
+                y: model-input.y + 34px;
+                text: root.model-err;
+                color: Pal.red;
+                font-size: 11px;
+            }
+
+            Text { x: 0px; y: model-input.y + 58px; height: 30px; text: "Thinking"; color: Pal.text; vertical-alignment: center; }
+            t0 := Btn { x: 164px; y: model-input.y + 58px; width: 70px; label: "minimal"; on: root.thinking == 0; clicked => { root.thinking-picked(0); } }
+            t1 := Btn { x: 240px; y: model-input.y + 58px; width: 56px; label: "low"; on: root.thinking == 1; clicked => { root.thinking-picked(1); } }
+            t2 := Btn { x: 302px; y: model-input.y + 58px; width: 70px; label: "medium"; on: root.thinking == 2; clicked => { root.thinking-picked(2); } }
+            t3 := Btn { x: 378px; y: model-input.y + 58px; width: 56px; label: "high"; on: root.thinking == 3; clicked => { root.thinking-picked(3); } }
+
+            Text { x: 0px; y: model-input.y + 102px; height: 30px; text: "Keys file"; color: Pal.text; vertical-alignment: center; }
+            keys-field := TextField {
+                x: 164px;
+                y: model-input.y + 102px;
+                width: 290px;
+                placeholder: "Not set";
+                text <=> root.keys-path;
+                edited(t) => { root.keys-edited(t); }
+            }
+            keys-browse := Btn { x: 464px; y: model-input.y + 102px; width: 90px; label: "Browse\u{2026}"; clicked => { root.browse(); } }
+
+            s8 := RangeRow { y: model-input.y + 144px; width: 580px; label: root.ranges[8].label; min: root.ranges[8].min; lo: root.ranges[8].lo; hi: root.ranges[8].hi; max: root.ranges[8].max; step: root.ranges[8].step; unit: root.ranges[8].unit; value: root.ranges[8].value; edited(v) => { root.range-edited(8, v); } }
+        }
+
+        // reset (every page)
+        reset-btn := Rectangle {
+            x: parent.width - 28px - 150px;
+            y: parent.height - 24px - 30px;
+            width: 150px;
+            height: 30px;
+            border-radius: 7px;
+            background: rt.has-hover ? #ffffff10 : transparent;
+            Text {
+                text: "Reset to defaults";
+                color: rt.has-hover ? Pal.text : Pal.dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            rt := TouchArea { clicked => { root.reset(root.page); } }
+        }
+    }
+}

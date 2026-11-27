@@ -7,6 +7,7 @@ pub mod input;
 mod overlay;
 pub mod placement;
 mod popup;
+mod settings_win;
 pub mod selection;
 mod ui;
 
@@ -21,7 +22,9 @@ pub use clipboard::{Clipboard, Snapshot};
 pub use overlay::WinRegionCapturer;
 pub use selection::{WinKeySender, WinSelectionReader, paste_back};
 pub use popup::{ErrorText, PopupEvent, PopupInfo};
+pub use settings_win::SettingsInfo;
 pub use ui::{HotkeyStatus, Ui, UiEvent};
+pub(crate) use ui::ui_focus;
 
 /// Makes the process per-monitor DPI aware (v2). Call before creating any window.
 pub fn init_dpi() {

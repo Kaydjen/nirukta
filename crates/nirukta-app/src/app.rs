@@ -163,6 +163,38 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The settings window as the `state` command shows it.
+fn settings_json(i: &nirukta_platform_win::SettingsInfo) -> Value {
+    if !i.open {
+        return json!({"open": false, "hwnd": 0});
+    }
+    let s = &i.snapshot;
+    let widgets: serde_json::Map<String, Value> =
+        i.widgets.iter().map(|(n, r)| (n.clone(), json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h}))).collect();
+    let values: serde_json::Map<String, Value> = s.values.iter().map(|(n, v)| ((*n).to_string(), json!(v))).collect();
+    json!({
+        "open": true,
+        "hwnd": i.hwnd,
+        "scale": i.scale,
+        "client": i.client.map(|r| json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})),
+        "page": s.page,
+        "capturing": s.capturing,
+        "corner": s.corner,
+        "layout": s.layout,
+        "bars": s.bars,
+        "hotkeys": s.hotkeys,
+        "problems": s.problems,
+        "values": values,
+        "target": s.target,
+        "models": s.models,
+        "thinking": s.thinking,
+        "keys_path": s.keys_path,
+        "model_error": s.model_error,
+        "unsaved": s.unsaved,
+        "widgets": widgets,
+    })
+}
+
 fn kind_name(kind: ErrorKind) -> Value {
     serde_json::to_value(kind).unwrap_or(Value::Null)
 }
@@ -215,6 +247,29 @@ impl Shared {
         }
     }
 
+    /// Opens the settings window on the current config.
+    pub fn open_settings(&self) -> Value {
+        let Some(services) = &self.services else { return json!({"ok": false, "error": "settings need the desktop"}) };
+        let cfg = lock(&self.store).current().clone();
+        services.ui.open_settings(&cfg);
+        json!({"ok": true})
+    }
+
+    pub fn close_settings(&self) -> Value {
+        let Some(services) = &self.services else { return json!({"ok": false, "error": "settings need the desktop"}) };
+        services.ui.close_settings();
+        json!({"ok": true})
+    }
+
+    /// Writes the settings window's changes into the config file; the file watcher applies them.
+    pub fn write_edits(&self, edits: &[nirukta_core::settings::Edit]) {
+        let path = self.config_path();
+        match nirukta_core::settings::apply_edits(&path, edits) {
+            Ok(()) => tracing::info!(keys = edits.len(), "settings saved"),
+            Err(e) => tracing::warn!("settings not saved: {e}"),
+        }
+    }
+
     /// Applies a (re)loaded config: popup look, hotkeys, engine.
     pub fn apply_config(&self, cfg: &Config) {
         self.apply_services(cfg);
@@ -235,6 +290,7 @@ impl Shared {
         let target = lock(&self.lang_override).clone().unwrap_or_else(|| cfg.language.target.clone());
         services.ui.set_language(&target);
         services.ui.set_languages(&cfg.language.choices);
+        services.ui.refresh_settings(cfg);
         match cfg.hotkeys() {
             Ok(keys) => {
                 let statuses = services.ui.register_hotkeys(&keys);
@@ -246,6 +302,7 @@ impl Shared {
                         ),
                     }
                 }
+                services.ui.settings_hotkeys(&statuses);
                 *lock(&self.hotkeys) = statuses;
             }
             Err(e) => tracing::warn!("hotkeys not registered: {e}"),
@@ -788,6 +845,21 @@ impl Shared {
                     Err(e) => (json!({"ok": false, "error": e}), false),
                 }
             }
+            "settings" => match text.as_deref().map(str::trim) {
+                Some("open") => (self.open_settings(), false),
+                Some("close") => (self.close_settings(), false),
+                Some(t) if t.starts_with("shot ") => {
+                    let Some(services) = &self.services else {
+                        return (json!({"ok": false, "error": "settings need the desktop"}), false);
+                    };
+                    let path = t["shot ".len()..].trim();
+                    match services.ui.settings_shot(std::path::Path::new(path)) {
+                        Ok(()) => (json!({"ok": true, "path": path}), false),
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                _ => (json!({"ok": false, "error": "settings takes open, close or shot <path>"}), false),
+            },
             "hide" => {
                 self.dismiss();
                 (json!({"ok": true}), false)
@@ -881,6 +953,7 @@ impl Shared {
                 },
             })
         });
+        let settings = self.services.as_ref().map(|s| settings_json(&s.ui.settings_info()));
         let (cpu_ms, private_mb) = nirukta_platform_win::process_stats();
         let engine = {
             let slot = lock(&self.engine);
@@ -905,6 +978,7 @@ impl Shared {
             "popup_visible": rect.is_some(),
             "window_rect": r(rect),
             "popup": popup,
+            "settings": settings,
             "process": {"cpu_ms": cpu_ms, "private_mb": private_mb},
             "foreground_at_hotkey": run.foreground_at_hotkey,
             "foreground_now": foreground_window(),

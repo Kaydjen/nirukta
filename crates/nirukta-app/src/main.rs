@@ -21,9 +21,9 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 use crate::app::{Services, Shared};
 
-const USAGE: &str = "usage: nirukta [--config <path>] [translate|region [x,y,w,h]|proofread|replace|hide|state|shot <path>|followup <text>|lang <code>|copy|pin on|off|quit]";
-const COMMANDS: [&str; 12] =
-    ["translate", "region", "proofread", "replace", "hide", "state", "shot", "followup", "lang", "copy", "pin", "quit"];
+const USAGE: &str = "usage: nirukta [--config <path>] [translate|region [x,y,w,h]|proofread|replace|hide|state|shot <path>|followup <text>|lang <code>|copy|pin on|off|settings open|close|shot <path>|quit]";
+const COMMANDS: [&str; 13] =
+    ["translate", "region", "proofread", "replace", "hide", "state", "shot", "followup", "lang", "copy", "pin", "settings", "quit"];
 
 struct Cli {
     config: Option<PathBuf>,
@@ -43,7 +43,7 @@ fn parse_args() -> Result<Cli, String> {
             cli.command = Some(arg);
         } else if cli.command.is_some() && cli.arg.is_none() {
             cli.arg = Some(arg);
-        } else if cli.command.as_deref() == Some("followup") {
+        } else if matches!(cli.command.as_deref(), Some("followup" | "settings")) {
             // a question is several words
             if let Some(q) = cli.arg.as_mut() {
                 q.push(' ');
@@ -89,7 +89,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         let mut request = json!({ "cmd": command });
         match (command.as_str(), cli.arg) {
             ("shot", Some(path)) => request["path"] = json!(path),
-            ("followup" | "lang" | "pin", Some(text)) => request["text"] = json!(text),
+            ("followup" | "lang" | "pin" | "settings", Some(text)) => request["text"] = json!(text),
             ("region", Some(rect)) => {
                 let parts: Result<Vec<i64>, _> = rect.split(',').map(|v| v.trim().parse::<i64>()).collect();
                 match parts {
@@ -192,6 +192,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     }
                     UiEvent::Tray(TrayAction::Quit) => shared.request_quit(),
                     UiEvent::Tray(TrayAction::Reload) => shared.reload_config(),
+                    UiEvent::SettingsEdits(edits) => shared.write_edits(&edits),
+                    UiEvent::Tray(TrayAction::Settings) => {
+                        let _ = shared.open_settings();
+                    }
                     UiEvent::Tray(TrayAction::OpenConfig) => nirukta_platform_win::open_path(&shared.config_path()),
                     UiEvent::Tray(TrayAction::Command(mode)) => {
                         shared.start(mode, nirukta_platform_win::foreground_window());

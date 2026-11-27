@@ -2254,3 +2254,262 @@ fn shot_to_dir(app: &App, dir: &Path, name: &str) {
     let reply = app.cli(&format!("shot {}", path.display()));
     println!("[shot] {} {reply}", path.display());
 }
+
+// ---------------------------------------------------------------- settings window (step 16)
+
+fn settings_of(app: &App) -> Value {
+    app.state()["settings"].clone()
+}
+
+fn sw(s: &Value, name: &str) -> Rect {
+    let v = &s["widgets"][name];
+    assert!(v.is_object(), "no settings widget `{name}`: {}", s["widgets"]);
+    rect_of(v)
+}
+
+fn config_text(app: &App) -> String {
+    std::fs::read_to_string(&app.config).unwrap_or_default()
+}
+
+fn wait_config(app: &App, what: &str, has: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        let t = config_text(app);
+        if t.contains(has) {
+            return t;
+        }
+        assert!(Instant::now() < until, "config never got {what} (`{has}`):\n{t}");
+        sleep(Duration::from_millis(60));
+    }
+}
+
+fn wait_settings(app: &App, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+    app.wait_for(what, 8, |s| done(&s["settings"]));
+    settings_of(app)
+}
+
+fn open_settings(app: &App) -> Value {
+    assert_eq!(app.cli("settings open")["ok"], true);
+    let s = wait_settings(app, "settings open", |s| s["open"] == true);
+    let hwnd = HWND(s["hwnd"].as_i64().unwrap() as isize as *mut _);
+    focus(hwnd);
+    settings_of(app)
+}
+
+fn focus_settings(app: &App) {
+    let s = settings_of(app);
+    focus(HWND(s["hwnd"].as_i64().unwrap() as isize as *mut _));
+}
+
+fn page_to(app: &App, page: &str) -> Value {
+    let s = settings_of(app);
+    if s["page"] != page {
+        click_rect(sw(&s, &format!("nav.{page}")));
+    }
+    wait_settings(app, "page", |s| s["page"] == page)
+}
+
+fn shot_settings(app: &App, name: &str) {
+    let path = PathBuf::from(r"c:\_src\nirukta\.ai\design\app-shots").join(format!("{name}.png"));
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let reply = app.cli(&format!("settings shot {}", path.display()));
+    assert_eq!(reply["ok"], true, "settings shot {name}: {reply}");
+    println!("[shot] {}", path.display());
+}
+
+/// Drags the thumb of slider `id` to display value `to` (a value outside the hard range drags past the track end).
+fn drag_slider(app: &App, id: &str, to: f32) {
+    let s = settings_of(app);
+    let spec = nirukta_core::settings::slider(id).unwrap();
+    let r = sw(&s, &format!("slider.{id}"));
+    let x_of = |v: f32| r.x + ((v - spec.min) / (spec.max - spec.min) * r.w as f32).round() as i32;
+    let y = r.y + r.h as i32 / 2;
+    let now = s["values"][id].as_f64().unwrap() as f32;
+    mouse_to(x_of(now), y);
+    sleep(Duration::from_millis(60));
+    mouse_button(true);
+    let (a, b) = (x_of(now), x_of(to));
+    for i in 1..=6 {
+        mouse_to(a + (b - a) * i / 6, y);
+    }
+    sleep(Duration::from_millis(40));
+    mouse_button(false);
+    sleep(Duration::from_millis(100));
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn za_settings_popup_page() {
+    preflight();
+    let app = App::start(None);
+    // The user's comments and a key nirukta does not know must survive every save.
+    let seeded = format!("# my own note\n{}", config_text(&app).replace("[popup]\n", "[popup]\nfuture_key = 7  # keep me\n"));
+    let g = app.generation();
+    std::fs::write(&app.config, seeded).unwrap();
+    app.wait_applied(g);
+
+    let mb0 = app.state()["process"]["private_mb"].as_f64().unwrap();
+    let s = open_settings(&app);
+    assert_eq!(s["page"], "hotkeys");
+    assert!(s["hwnd"].as_i64().unwrap() != 0);
+    sleep(Duration::from_millis(500));
+    let mb1 = app.state()["process"]["private_mb"].as_f64().unwrap();
+    shot_settings(&app, "step16-settings-hotkeys");
+
+    // Popup page: opacity down, inside and outside the recommended range.
+    let s = page_to(&app, "popup");
+    assert_eq!(s["values"]["opacity"], 68.0);
+    shot_settings(&app, "step16-settings-popup");
+    drag_slider(&app, "opacity", 40.0);
+    let text = wait_config(&app, "opacity 0.4", "opacity = 0.4");
+    assert!(text.starts_with("# my own note"), "comment kept:\n{text}");
+    assert!(text.contains("future_key = 7  # keep me"), "unknown key and its comment kept:\n{text}");
+    assert_eq!(settings_of(&app)["values"]["opacity"], 40.0);
+
+    // The width goes far beyond the recommended range, then down to the floor.
+    drag_slider(&app, "width", 1000.0);
+    wait_config(&app, "max_width 1000", "max_width = 1000");
+    let v = settings_of(&app)["values"]["width"].as_f64().unwrap();
+    assert!(v > 640.0, "value beyond the recommended range is allowed: {v}");
+    shot_settings(&app, "step16-settings-popup-wide");
+    drag_slider(&app, "width", 0.0);
+    wait_config(&app, "max_width 200", "max_width = 200");
+    assert_eq!(settings_of(&app)["values"]["width"], 200.0, "the floor holds");
+    drag_slider(&app, "width", 380.0);
+    wait_config(&app, "max_width 380", "max_width = 380");
+
+    // Corner, bars and layout.
+    let s = settings_of(&app);
+    click_rect(sw(&s, "corner.tl"));
+    wait_config(&app, "top-left", "corner = \"top-left\"");
+    click_rect(sw(&settings_of(&app), "bars"));
+    wait_config(&app, "bars on", "bars_always_visible = true");
+    wait_settings(&app, "bars shown", |s| s["bars"] == true && s["corner"] == "top-left");
+    click_rect(sw(&settings_of(&app), "layout.right"));
+    wait_config(&app, "layout right", "layout = \"right\"");
+    shot_settings(&app, "step16-settings-popup-changed");
+
+    // Motion page.
+    page_to(&app, "motion");
+    drag_slider(&app, "anim", 200.0);
+    wait_config(&app, "anim 200", "anim_ms = 200");
+    drag_slider(&app, "autohide", 0.0);
+    shot_settings(&app, "step16-settings-motion");
+
+    // The next popup uses the saved values.
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_za_{}.txt", nonce()), "Settings drive the popup.");
+    notepad.select_all();
+    let (work, scale) = work_and_scale(notepad.hwnd);
+    sleep(Duration::from_millis(500));
+    let s = trigger(&app, KEY_7);
+    assert_eq!(s["phase"], "shown", "{s:#}\n{}", app.log_tail());
+    let opacity = s["popup"]["opacity"].as_f64().unwrap();
+    assert!((opacity - 0.4).abs() < 0.001, "opacity from the slider: {opacity}");
+    let win = rect_of(&s["window_rect"]);
+    let margin = (16.0 * scale).round() as i32;
+    assert_eq!((win.x, win.y), (work.x + margin, work.y + margin), "top-left corner: {win:?} in {work:?}");
+    assert_eq!(s["popup"]["layout"], "right");
+    assert_eq!(s["popup_corner"], "top-left");
+    hide_and_wait(&app);
+    drop(notepad);
+
+    // Reset puts the popup page back to the defaults and keeps the comments.
+    focus_settings(&app);
+    page_to(&app, "popup");
+    click_rect(sw(&settings_of(&app), "reset"));
+    let text = wait_config(&app, "default opacity", "opacity = 0.68");
+    assert!(text.contains("corner = \"bottom-right\"") && text.contains("max_width = 460") && text.contains("bars_always_visible = false"), "{text}");
+    assert!(text.contains("layout = \"def\""), "{text}");
+    assert!(text.starts_with("# my own note") && text.contains("future_key = 7  # keep me"), "{text}");
+    let s = wait_settings(&app, "defaults shown", |s| s["values"]["opacity"] == 68.0 && s["corner"] == "bottom-right" && s["bars"] == false);
+    assert_eq!(s["values"]["width"], 460.0);
+    shot_settings(&app, "step16-settings-popup-reset");
+
+    // Closing frees the window.
+    assert_eq!(app.cli("settings close")["ok"], true);
+    wait_settings(&app, "settings closed", |s| s["open"] == false);
+    sleep(Duration::from_millis(800));
+    let mb2 = app.state()["process"]["private_mb"].as_f64().unwrap();
+    println!("[memory] private MB before open {mb0:.1}, open {mb1:.1}, after close {mb2:.1}");
+    assert!(mb2 < mb1 + 1.0, "closing does not keep the window's memory: {mb1} -> {mb2}");
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn zb_settings_hotkeys_language_engine() {
+    preflight();
+    let app = App::start(None);
+    open_settings(&app);
+
+    // Capture a new translate combination by clicking the field and pressing it.
+    let s = page_to(&app, "hotkeys");
+    click_rect(sw(&s, "hotkeys.translate"));
+    wait_settings(&app, "listening", |s| s["capturing"] == 0);
+    shot_settings(&app, "step16-settings-capturing");
+    input::chord(&[VK_CONTROL, VK_MENU, VK_SHIFT, KEY_6]);
+    wait_config(&app, "the new combination", "translate = \"Ctrl+Alt+Shift+6\"");
+    let s = app.wait_for("combination bound", 8, |s| s["hotkeys"]["active"]["translate"] == "Ctrl+Alt+Shift+6");
+    assert_eq!(s["hotkeys"]["active"]["region"], "Ctrl+Alt+Shift+8", "the others stay bound after listening");
+    let st = settings_of(&app);
+    assert_eq!(st["capturing"], Value::Null);
+    assert_eq!(st["hotkeys"][0], "Ctrl+Alt+Shift+6");
+
+    // A combination another action uses is refused in plain words and nothing is written.
+    click_rect(sw(&st, "hotkeys.translate"));
+    wait_settings(&app, "listening", |s| s["capturing"] == 0);
+    input::chord(&[VK_CONTROL, VK_MENU, VK_SHIFT, KEY_8]);
+    let st = wait_settings(&app, "clash shown", |s| s["problems"][0].as_str().is_some_and(|p| !p.is_empty()));
+    println!("[problem] {}", st["problems"][0]);
+    assert!(st["problems"][0].as_str().unwrap().contains("Region"));
+    shot_settings(&app, "step16-settings-hotkey-clash");
+    sleep(Duration::from_millis(500));
+    assert!(config_text(&app).contains("translate = \"Ctrl+Alt+Shift+6\""));
+    // No modifier: refused too.
+    click_rect(sw(&st, "hotkeys.proofread"));
+    wait_settings(&app, "listening", |s| s["capturing"] == 2);
+    key_tap(KEY_A);
+    wait_settings(&app, "no-modifier problem", |s| s["problems"][2].as_str().is_some_and(|p| p.contains("Ctrl")));
+
+    // Language and engine pages.
+    let st = page_to(&app, "language");
+    shot_settings(&app, "step16-settings-language");
+    click_rect(sw(&st, "lang.pl"));
+    wait_config(&app, "target pl", "target = \"pl\"");
+    let s = app.wait_for("target applied", 8, |s| s["target_lang"] == "pl");
+    assert_eq!(s["target_lang"], "pl");
+
+    let st = page_to(&app, "engine");
+    click_rect(sw(&st, "models.input"));
+    type_text("model-extra");
+    key_tap(VK_RETURN);
+    wait_config(&app, "the added model", "model-extra");
+    let s = app.wait_for("chain rebuilt", 8, |s| s["engine"]["chain"].as_array().is_some_and(|c| c.len() == 4));
+    assert_eq!(s["engine"]["chain"][3], "model-extra");
+    let st = settings_of(&app);
+    click_rect(sw(&st, "model.3.up"));
+    let s = app.wait_for("chain reordered", 8, |s| s["engine"]["chain"][2] == "model-extra");
+    assert_eq!(s["engine"]["chain"][3], "gemini-3.1-flash-lite");
+    click_rect(sw(&settings_of(&app), "model.2.remove"));
+    let s = app.wait_for("chain shortened", 8, |s| s["engine"]["chain"].as_array().is_some_and(|c| c.len() == 3));
+    assert_eq!(s["engine"]["chain"][2], "gemini-3.1-flash-lite");
+    click_rect(sw(&settings_of(&app), "thinking.low"));
+    wait_config(&app, "thinking low", "thinking_level = \"low\"");
+    drag_slider(&app, "timeout", 100.0);
+    wait_config(&app, "timeout", "timeout_s = 100");
+    shot_settings(&app, "step16-settings-engine");
+
+    // Closing and reopening shows the saved values.
+    app.cli("settings close");
+    wait_settings(&app, "closed", |s| s["open"] == false);
+    open_settings(&app);
+    let st = page_to(&app, "language");
+    assert_eq!(st["target"], "pl");
+    app.cli("settings close");
+    wait_settings(&app, "closed", |s| s["open"] == false);
+    // The new translate combination fires.
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_e2e_zb_{}.txt", nonce()), "Captured hotkey fires.");
+    notepad.select_all();
+    let s = trigger(&app, KEY_6);
+    assert_eq!(s["phase"], "shown", "{s:#}\n{}", app.log_tail());
+    hide_and_wait(&app);
+}

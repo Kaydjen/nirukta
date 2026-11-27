@@ -5,6 +5,7 @@ pub mod config;
 pub mod domain;
 pub mod hotkey;
 pub mod platform;
+pub mod settings;
 pub mod state;
 pub mod store;
 

@@ -71,6 +71,18 @@ impl Key {
         u16::from(n.as_bytes()[0]) // letters and digits: VK equals ASCII
     }
 
+    /// The key of a Windows virtual-key code; `None` for modifiers and keys that cannot be bound.
+    pub fn from_vk(vk: u16) -> Option<Key> {
+        if let Some(&(name, _)) = NAMED_KEYS.iter().find(|(_, code)| *code == vk) {
+            return Some(Key(name.to_string()));
+        }
+        match vk {
+            0x30..=0x39 | 0x41..=0x5A => Some(Key(char::from(vk as u8).to_string())),
+            0x70..=0x87 => Some(Key(format!("F{}", vk - 0x6F))),
+            _ => None,
+        }
+    }
+
     fn parse(s: &str) -> Option<Key> {
         let lower = s.to_ascii_lowercase();
         if let Some(&(name, _)) = NAMED_KEYS.iter().find(|(n, _)| n.eq_ignore_ascii_case(&lower)) {
@@ -155,6 +167,15 @@ mod tests {
         assert_eq!(h.to_string(), "Ctrl+Alt+T");
         assert_eq!("Win+Shift+f12".parse::<Hotkey>().unwrap().key.vk(), 0x7B);
         assert_eq!("Ctrl+Shift+Space".parse::<Hotkey>().unwrap().key.vk(), 0x20);
+    }
+
+    #[test]
+    fn keys_from_virtual_codes() {
+        for name in ["A", "Z", "0", "9", "F1", "F24", "Space", "Esc", "Left", "Delete"] {
+            let k: Hotkey = format!("Ctrl+{name}").parse().unwrap();
+            assert_eq!(Key::from_vk(k.key.vk()), Some(k.key), "{name}");
+        }
+        assert_eq!(Key::from_vk(0x11), None);
     }
 
     #[test]

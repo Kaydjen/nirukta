@@ -96,6 +96,7 @@ pub trait PopupHost {
 pub enum TrayAction {
     Command(Mode),
     OpenConfig,
+    Settings,
     Reload,
     Quit,
 }

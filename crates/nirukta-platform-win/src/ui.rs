@@ -46,11 +46,12 @@ const TICK_ID: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const ESC_ID: i32 = 100;
 const MENU_OPEN: usize = 1;
+const MENU_SETTINGS: usize = 4;
 const MENU_RELOAD: usize = 2;
 const MENU_QUIT: usize = 3;
 
 /// Something the UI thread reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
     /// A registered hotkey fired; `foreground` is the window in front at that moment.
     Hotkey { mode: Mode, foreground: isize },
@@ -69,6 +70,8 @@ pub enum UiEvent {
     Followup(String),
     /// The error card's button; which error it was showing.
     ErrorAction(ErrorKind),
+    /// The settings window changed these keys of the config file (debounced).
+    SettingsEdits(Vec<nirukta_core::settings::Edit>),
 }
 
 /// Outcome of registering one hotkey.
@@ -96,6 +99,11 @@ enum Cmd {
     Apply(AnswerEvent),
     Hide,
     Shot(PathBuf, Sender<Result<(), String>>),
+    SettingsOpen(Box<nirukta_core::Config>),
+    SettingsClose,
+    SettingsRefresh(Box<nirukta_core::Config>),
+    SettingsHotkeys(Vec<HotkeyStatus>),
+    SettingsShot(PathBuf, Sender<Result<(), String>>),
     Quit,
 }
 
@@ -104,6 +112,7 @@ pub struct Ui {
     tx: Mutex<Sender<Cmd>>,
     hwnd: isize,
     info: Arc<Mutex<PopupInfo>>,
+    settings: Arc<Mutex<crate::SettingsInfo>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -114,14 +123,16 @@ impl Ui {
         let (ready_tx, ready_rx) = mpsc::channel();
         let info = Arc::new(Mutex::new(PopupInfo::default()));
         let info_for_thread = info.clone();
+        let settings = Arc::new(Mutex::new(crate::SettingsInfo::default()));
+        let settings_for_thread = settings.clone();
         let thread = thread::Builder::new()
             .name("ui".into())
-            .spawn(move || run(rx, events, info_for_thread, ready_tx))
+            .spawn(move || run(rx, events, info_for_thread, settings_for_thread, ready_tx))
             .map_err(|e| PlatformError(e.to_string()))?;
         let hwnd = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| PlatformError("the UI thread did not start".into()))??;
-        Ok(Ui { tx: Mutex::new(tx), hwnd, info, thread: Mutex::new(Some(thread)) })
+        Ok(Ui { tx: Mutex::new(tx), hwnd, info, settings, thread: Mutex::new(Some(thread)) })
     }
 
     fn send(&self, cmd: Cmd) {
@@ -201,6 +212,37 @@ impl Ui {
         rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err("the UI thread did not answer".into()))
     }
 
+    /// Opens the settings window (or brings the open one to the front).
+    pub fn open_settings(&self, cfg: &nirukta_core::Config) {
+        self.send(Cmd::SettingsOpen(Box::new(cfg.clone())));
+    }
+
+    pub fn close_settings(&self) {
+        self.send(Cmd::SettingsClose);
+    }
+
+    /// A reloaded config for the open settings window.
+    pub fn refresh_settings(&self, cfg: &nirukta_core::Config) {
+        self.send(Cmd::SettingsRefresh(Box::new(cfg.clone())));
+    }
+
+    /// Outcome of the latest hotkey registration, shown under the fields of the settings window.
+    pub fn settings_hotkeys(&self, statuses: &[HotkeyStatus]) {
+        self.send(Cmd::SettingsHotkeys(statuses.to_vec()));
+    }
+
+    /// Saves the settings window as a PNG file.
+    pub fn settings_shot(&self, path: &std::path::Path) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::SettingsShot(path.to_path_buf(), tx));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err("the UI thread did not answer".into()))
+    }
+
+    /// State of the settings window.
+    pub fn settings_info(&self) -> crate::SettingsInfo {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Popup rectangle in physical pixels while it is visible.
     pub fn rect(&self) -> Option<Rect> {
         self.info().window
@@ -276,24 +318,27 @@ struct State {
     prev_fg: Cell<isize>,
     /// First half of a surrogate pair typed into the field.
     high: Cell<u16>,
+    /// Hotkeys released while a settings field listens for a combination.
+    suspended: RefCell<Vec<Bound>>,
 }
 
 fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut _)
 }
 
-fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, info: Arc<Mutex<PopupInfo>>, ready: Sender<PlatformResult<isize>>) {
+fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, info: Arc<Mutex<PopupInfo>>, settings: Arc<Mutex<crate::SettingsInfo>>, ready: Sender<PlatformResult<isize>>) {
     let state = Box::new(State {
         main: Cell::new(0),
         popup: Cell::new(0),
         // SAFETY: static string.
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         rx,
-        events,
+        events: events.clone(),
         info,
         inner: RefCell::new(None),
         prev_fg: Cell::new(0),
         high: Cell::new(0),
+        suspended: RefCell::default(),
     });
     let state: &'static State = Box::leak(state);
     // SAFETY: classic window setup on this thread; the leaked state outlives every window.
@@ -355,6 +400,7 @@ fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, info: Arc<Mutex<PopupInfo>>, 
             timer_ms: 0,
             error: None,
         });
+        crate::settings_win::init(events, settings, main);
         add_tray(main);
         let _ = ready.send(Ok(main.0 as isize));
 
@@ -418,6 +464,14 @@ unsafe extern "system" fn main_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
             }
             WM_TIMER if wparam.0 == TICK_ID => {
                 tick(st, window);
+                LRESULT(0)
+            }
+            m if m == crate::settings_win::WM_CAPTURE => {
+                if wparam.0 != 0 {
+                    suspend_hotkeys(st);
+                } else {
+                    resume_hotkeys(st);
+                }
                 LRESULT(0)
             }
             WM_TRAY => {
@@ -488,6 +542,11 @@ fn force_foreground(target: HWND) {
             let _ = AttachThreadInput(me, front_thread, false);
         }
     }
+}
+
+/// Brings a window of this thread to the front.
+pub(crate) fn ui_focus(target: HWND) {
+    force_foreground(target);
 }
 
 /// The follow-up field takes the keyboard: the popup window becomes the active one.
@@ -710,7 +769,15 @@ fn drain(st: &State) {
                 let r = inner(st).popup.shot(&path).map_err(|e| e.to_string());
                 let _ = reply.send(r);
             }
+            Cmd::SettingsOpen(cfg) => crate::settings_win::open(&cfg),
+            Cmd::SettingsClose => crate::settings_win::close(),
+            Cmd::SettingsRefresh(cfg) => crate::settings_win::refresh(&cfg),
+            Cmd::SettingsHotkeys(statuses) => crate::settings_win::hotkey_status(&statuses),
+            Cmd::SettingsShot(path, reply) => {
+                let _ = reply.send(crate::settings_win::shot(&path));
+            }
             Cmd::Quit => {
+                crate::settings_win::close();
                 // SAFETY: destroys our own window; WM_DESTROY ends the loop.
                 unsafe {
                     unregister_all(st);
@@ -725,6 +792,37 @@ fn drain(st: &State) {
         inner(st).popup.flush();
     }
     publish(st);
+}
+
+/// Releases the global hotkeys so that the combination being captured reaches the settings window.
+fn suspend_hotkeys(st: &State) {
+    let mut inn = inner(st);
+    let mut held = st.suspended.borrow_mut();
+    for b in inn.registered.drain(..) {
+        // SAFETY: the id was registered on this window.
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd(st.main.get())), b.id);
+        }
+        held.push(b);
+    }
+}
+
+/// Binds again what `suspend_hotkeys` released (a mode a reload bound in the meantime keeps its new key).
+fn resume_hotkeys(st: &State) {
+    let held: Vec<Bound> = st.suspended.borrow_mut().drain(..).collect();
+    let mut inn = inner(st);
+    for b in held {
+        if inn.registered.iter().any(|r| r.mode == b.mode) {
+            continue;
+        }
+        if let Ok(hk) = b.hotkey.parse::<nirukta_core::Hotkey>() {
+            // SAFETY: registers on our hidden window, from its own thread.
+            let ok = unsafe { RegisterHotKey(Some(hwnd(st.main.get())), b.id, modifier_flags(&hk), u32::from(hk.key.vk())) };
+            if ok.is_ok() {
+                inn.registered.push(b);
+            }
+        }
+    }
 }
 
 fn unregister_all(st: &State) {
@@ -940,6 +1038,7 @@ fn tray_menu(window: HWND) -> Option<TrayAction> {
     // SAFETY: a popup menu on our own window; SetForegroundWindow is required for it to dismiss properly.
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open config"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, w!("Reload"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
@@ -950,6 +1049,7 @@ fn tray_menu(window: HWND) -> Option<TrayAction> {
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         match picked {
+            MENU_SETTINGS => Some(TrayAction::Settings),
             MENU_OPEN => Some(TrayAction::OpenConfig),
             MENU_RELOAD => Some(TrayAction::Reload),
             MENU_QUIT => Some(TrayAction::Quit),

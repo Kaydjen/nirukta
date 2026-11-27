@@ -104,6 +104,22 @@ impl Platform for Backend {
     }
 }
 
+/// Installs the software backend (once per process).
+pub(crate) fn init_platform() {
+    let _ = START.get_or_init(Instant::now);
+    let _ = slint::platform::set_platform(Box::new(Backend));
+}
+
+/// The window adapter created last.
+pub(crate) fn last_window() -> Rc<MinimalSoftwareWindow> {
+    WINDOWS.with(|v| v.borrow().last().cloned()).expect("no window adapter was created")
+}
+
+/// Drops the registry's reference to a window whose component is gone.
+pub(crate) fn forget_window(w: &Rc<MinimalSoftwareWindow>) {
+    WINDOWS.with(|v| v.borrow_mut().retain(|x| !Rc::ptr_eq(x, w)));
+}
+
 pub use slint::platform::software_renderer::PremultipliedRgbaColor as Px;
 
 /// Content and geometry of the scene, in logical px.
@@ -117,8 +133,7 @@ pub struct Scene {
 impl Scene {
     /// Creates the scene; call on the thread that will render and feed it events.
     pub fn new() -> Scene {
-        let _ = START.get_or_init(Instant::now);
-        let _ = slint::platform::set_platform(Box::new(Backend));
+        init_platform();
         let ui = PopupScene::new().expect("cannot create the popup scene");
         let win = WINDOWS.with(|v| v.borrow().last().cloned()).expect("the popup window adapter was not created");
         let events: Rc<RefCell<Vec<SceneEvent>>> = Rc::default();

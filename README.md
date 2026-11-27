@@ -18,9 +18,21 @@ cargo build --release
 target\release\nirukta.exe
 ```
 
-The app lives in the tray (right-click the icon: **Open config**, **Reload**, **Quit**). On the first run it writes a commented config file and registers the hotkeys. It needs a file with Gemini API keys (see below) before it can translate.
+The app lives in the tray (right-click the icon: **Settings**, **Open config**, **Reload**, **Quit**). On the first run it writes a commented config file and registers the hotkeys. It needs a file with Gemini API keys (see below) before it can translate.
 
 If another instance is already running, a second start exits with a message.
+
+## Settings window
+
+Tray menu **Settings** (or `nirukta settings open`) opens a normal dark window with five pages. Every change is written to `config.toml` after 300 ms and applied by the same hot reload as a hand edit; comments, key order and keys nirukta does not know stay in the file. Closing the window destroys it, so it costs no memory while closed.
+
+- **Hotkeys**: click a field and press the combination. It needs a modifier, must differ from the other two, and the system may refuse it if another app holds it; the reason shows under the field. While a field listens, the global hotkeys step aside so that the combination reaches the window; `Esc` cancels.
+- **Popup**: a corner picker, the side-bar layout (`def`, `left`, `right`, `allright`), "bars always visible", max width, max height, opacity and margin.
+- **Motion**: when the bars appear and hide, the slide time, and the auto-hide time (0 = never).
+- **Language**: the default target, chosen from `[language] choices`.
+- **Engine**: the model chain (order, remove, add by name), thinking level, the keys file (type a path or **Browse**) and the timeout.
+
+Sliders have a two-tone track: the recommended range is bright, the rest is dim, and so is the number next to it. A value may leave the recommended range, down to a hard floor (opacity 10 %, popup sizes 200 px). The ranges live in one table, `SLIDERS` in `crates/nirukta-core/src/settings.rs`. **Reset to defaults** on each page restores that page's keys.
 
 ## Configuration
 
@@ -90,6 +102,8 @@ nirukta copy                                     copy the answer text
 nirukta pin on|off                               keep the popup open
 nirukta shot <file.png>                          save a screenshot of the popup area
 nirukta hide                                     close the popup
+nirukta settings open | close                    open or close the settings window
+nirukta settings shot <file.png>                 save a screenshot of the settings window
 nirukta quit                                     stop the app
 ```
 

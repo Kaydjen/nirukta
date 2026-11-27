@@ -6,6 +6,7 @@ pub mod content;
 pub mod geometry;
 pub mod glass;
 mod scene;
+pub mod settings;
 
 pub use content::{BlockSpec, Content, ErrorView, FollowTurn, View, error_view, language_name};
 pub use geometry::{Dwell, Edge, Form, Frame, GROUPS, Group, Rf, Slide};

@@ -1935,3 +1935,129 @@ fn x_pipe_commands() {
     app.cli("hide");
     assert_eq!(app.cli("followup anything")["ok"], false, "no answer, nothing to ask about");
 }
+
+// ---------------------------------------------------------------- layout presets (step 9)
+
+/// Edge each group must be on, per preset: language, actions, follow-up.
+const PRESET_EDGES: [(&str, [&str; 3]); 4] = [
+    ("def", ["top", "top", "bottom"]),
+    ("left", ["left", "left", "bottom"]),
+    ("right", ["right", "right", "bottom"]),
+    ("allright", ["right", "right", "right"]),
+];
+
+/// Asserts a group rectangle lies on `edge` of the card (physical px).
+fn assert_on_edge(name: &str, edge: &str, r: Rect, card: Rect) {
+    let (rx, ry, rr, rb) = (r.x, r.y, r.x + r.w as i32, r.y + r.h as i32);
+    let (cx, cy, cr, cb) = (card.x, card.y, card.x + card.w as i32, card.y + card.h as i32);
+    let ok = match edge {
+        "top" => rb <= cy && rx >= cx - 1 && rr <= cr + 1,
+        "bottom" => ry >= cb && rx >= cx - 1 && rr <= cr + 1,
+        "left" => rr <= cx && ry >= cy - 1 && rb <= cb + 1,
+        "right" => rx >= cr && ry >= cy - 1 && rb <= cb + 1,
+        other => panic!("unknown edge {other}"),
+    };
+    assert!(ok, "{name}: {r:?} is not on the {edge} edge of the card {card:?}");
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn y_layout_presets() {
+    preflight();
+    for (preset, edges) in PRESET_EDGES {
+        let app = App::start_cfg(None, &format!("layout = \"{preset}\"\n{ALWAYS}"));
+        let text = "Layout probe sentence, please. It has a few more words to make the card taller than the minimum.";
+        let (_notepad, state) = show_translation(&app, text, &format!("y_{preset}"));
+        let popup = &state["popup"];
+        assert_eq!(popup["layout"], preset, "{popup}");
+        let card = rect_of(&popup["card_rect"]);
+        let win = rect_of(&state["window_rect"]);
+        let scale = popup["scale"].as_f64().unwrap();
+        for (name, want) in ["lang", "actions", "ask"].into_iter().zip(edges) {
+            let g = &popup["group_rects"][name];
+            assert_eq!(g["edge"], want, "{preset}: {name} edge: {}", popup["group_rects"]);
+            let r = rect_of(g);
+            assert_on_edge(&format!("{preset}/{name}"), want, r, card);
+            assert!(
+                r.x >= win.x - 2 && r.y >= win.y - 2 && r.x + r.w as i32 <= win.x + win.w as i32 + 2 && r.y + r.h as i32 <= win.y + win.h as i32 + 2,
+                "{preset}/{name} {r:?} outside the window {win:?}"
+            );
+        }
+        // side groups use their column form: the language button is a square, 28 logical px
+        if edges[0] != "top" {
+            let lang = widget(&state, "lang");
+            assert_eq!(lang.w, lang.h, "{preset}: square language button {lang:?}");
+            assert_eq!(lang.w as f64, (28.0 * scale).round());
+        }
+        let shown: Vec<&str> = popup["visible_groups"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(shown, ["lang", "actions", "ask"], "{preset}: bars always visible");
+        // the window holds the card and the columns; the card keeps its width
+        assert_eq!(card.w as f64, (460.0 * scale).round(), "{preset}: card width");
+        if preset != "def" {
+            assert!(win.w > card.w, "{preset}: the window is wider than the card");
+        }
+        sleep(Duration::from_millis(300));
+        shot_named(&app, &format!("step9-{preset}"));
+
+        if preset == "allright" {
+            // the follow-up row opens from the button of the column
+            let ask = widget(&state, "ask");
+            click_rect(ask);
+            let s = app.wait_for("ask row open", 5, |s| s["popup"]["ask_open"] == true);
+            let f = widget(&s, "followup");
+            let card_now = rect_of(&s["popup"]["card_rect"]);
+            assert!(f.y >= card_now.y + card_now.h as i32, "the row lies below the card: {f:?} {card_now:?}");
+            assert!(card_now.y + (card_now.h as i32) < card.y + card.h as i32, "the card made room: {card_now:?} vs {card:?}");
+            let s = app.wait_for("field takes the keyboard", 5, |s| s["popup"]["field_active"] == true);
+            assert_eq!(s["foreground_now"], s["popup"]["hwnd"]);
+            sleep(Duration::from_millis(300));
+            shot_named(&app, "step9-allright-ask");
+            key_tap(VK_ESCAPE);
+            app.wait_for("field released", 5, |s| s["popup"]["field_active"] == false);
+            // the button closes the row again
+            click_rect(widget(&app.state(), "ask"));
+            app.wait_for("ask row closed", 5, |s| s["popup"]["ask_open"] == false);
+        }
+        app.cli("hide");
+        app.wait_for("hidden", 5, |s| s["popup_visible"] == false);
+    }
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn z_side_group_reveal() {
+    preflight();
+    let app = App::start_cfg(None, "layout = \"left\"");
+    let (_notepad, state) = show_translation(&app, "Side reveal probe sentence, please. A bit longer than before.", "z1");
+    let popup = &state["popup"];
+    assert!(popup["visible_groups"].as_array().unwrap().is_empty(), "groups start hidden: {popup}");
+    let lang = rect_of(&popup["group_rects"]["lang"]);
+    // the band beside the card, over the language group
+    let (x, y) = (lang.x + lang.w as i32 / 2, lang.y + lang.h as i32 / 2);
+    let t = Instant::now();
+    cursor_to(x, y);
+    let s = app.wait_for("side group revealed", 3, |s| {
+        s["popup"]["visible_groups"].as_array().is_some_and(|g| g.iter().any(|n| n == "lang"))
+    });
+    println!("[reveal-side] language group visible after {} ms", t.elapsed().as_millis());
+    assert!(t.elapsed() >= Duration::from_millis(150), "the dwell is respected");
+    let groups = s["popup"]["visible_groups"].as_array().unwrap();
+    assert!(!groups.iter().any(|n| n == "actions" || n == "ask"), "only the hovered group opens: {groups:?}");
+    sleep(Duration::from_millis(350));
+    // a click on the revealed square opens the menu inside the window
+    let lang_btn = widget(&app.state(), "lang");
+    click_rect(lang_btn);
+    let s = app.wait_for("menu open", 5, |s| s["popup"]["menu_open"] == true);
+    let win = rect_of(&s["window_rect"]);
+    let item = rect_of(&s["popup"]["menu_items"]["EN"]);
+    assert!(item.x >= win.x && item.x + item.w as i32 <= win.x + win.w as i32, "menu inside the window: {item:?} {win:?}");
+    let card = rect_of(&s["popup"]["card_rect"]);
+    assert!(item.x >= card.x, "the left dock's menu flies out over the card: {item:?} {card:?}");
+    shot_named(&app, "step9-left-menu");
+    key_tap(VK_ESCAPE);
+    app.wait_for("Esc closes the menu first", 5, |s| s["popup"]["menu_open"] == false);
+    assert_eq!(app.state()["popup_visible"], true, "the popup stays");
+    park_cursor();
+    app.wait_for("side group hidden", 3, |s| s["popup"]["visible_groups"].as_array().is_some_and(|g| g.is_empty()));
+    app.cli("hide");
+}

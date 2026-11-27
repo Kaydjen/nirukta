@@ -210,7 +210,7 @@ level = "debug"
     fn partial_file_merges_with_defaults() {
         let cfg = Config::parse("[popup]\ncorner = \"top-right\"\n[language]\ntarget = \"de\"").unwrap();
         assert_eq!(cfg.popup.corner, Corner::TopRight);
-        assert_eq!(cfg.popup.opacity, 0.85);
+        assert_eq!(cfg.popup.opacity, 0.68);
         assert_eq!(cfg.language.target, "de");
         assert_eq!(cfg.hotkeys.translate, "Ctrl+Alt+T");
         assert_eq!(cfg.engine.models.len(), 3);

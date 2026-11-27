@@ -110,7 +110,7 @@ impl Default for PopupConfig {
             margin_px: 16,
             max_width: 460,
             max_height: 520,
-            opacity: 0.85,
+            opacity: 0.68,
             layout: LayoutPreset::Def,
             bars_always_visible: false,
             reveal_ms: 150,
@@ -222,7 +222,7 @@ corner = "bottom-right"    # top-left | top-right | bottom-left | bottom-right
 margin_px = 16
 max_width = 460            # logical px
 max_height = 520
-opacity = 0.85             # 0.1 .. 1.0
+opacity = 0.68             # 0.1 .. 1.0
 layout = "def"             # def | left | right | allright
 bars_always_visible = false
 reveal_ms = 150

@@ -21,13 +21,15 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 use crate::app::{Services, Shared};
 
-const USAGE: &str = "usage: nirukta [--config <path>] [translate|region [x,y,w,h]|proofread|replace|hide|state|shot <path>|quit]";
-const COMMANDS: [&str; 8] = ["translate", "region", "proofread", "replace", "hide", "state", "shot", "quit"];
+const USAGE: &str = "usage: nirukta [--config <path>] [translate|region [x,y,w,h]|proofread|replace|hide|state|shot <path>|followup <text>|lang <code>|copy|pin on|off|quit]";
+const COMMANDS: [&str; 12] =
+    ["translate", "region", "proofread", "replace", "hide", "state", "shot", "followup", "lang", "copy", "pin", "quit"];
 
 struct Cli {
     config: Option<PathBuf>,
     command: Option<String>,
-    /// `shot`: the PNG path; `region`: `x,y,w,h` in screen pixels.
+    /// `shot`: the PNG path; `region`: `x,y,w,h` in screen pixels; `followup`: the question;
+    /// `lang`: the code; `pin`: `on` or `off`.
     arg: Option<String>,
 }
 
@@ -41,6 +43,12 @@ fn parse_args() -> Result<Cli, String> {
             cli.command = Some(arg);
         } else if cli.command.is_some() && cli.arg.is_none() {
             cli.arg = Some(arg);
+        } else if cli.command.as_deref() == Some("followup") {
+            // a question is several words
+            if let Some(q) = cli.arg.as_mut() {
+                q.push(' ');
+                q.push_str(&arg);
+            }
         } else {
             return Err(format!("unexpected argument `{arg}`"));
         }
@@ -81,6 +89,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         let mut request = json!({ "cmd": command });
         match (command.as_str(), cli.arg) {
             ("shot", Some(path)) => request["path"] = json!(path),
+            ("followup" | "lang" | "pin", Some(text)) => request["text"] = json!(text),
             ("region", Some(rect)) => {
                 let parts: Result<Vec<i64>, _> = rect.split(',').map(|v| v.trim().parse::<i64>()).collect();
                 match parts {
@@ -166,11 +175,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     UiEvent::Dismissed => shared.dismiss(),
                     UiEvent::ErrorAction(ErrorKind::QuotaAllKeys) => nirukta_platform_win::open_path(&shared.config_path()),
                     UiEvent::ErrorAction(_) => shared.retry(),
-                    // Behaviour of these arrives with the follow-up step; the buttons are drawn and report here.
-                    UiEvent::Copy => tracing::info!("popup: copy (not implemented yet)"),
-                    UiEvent::Pin(on) => tracing::info!(on, "popup: pin (not implemented yet)"),
-                    UiEvent::LanguageMenu => tracing::info!("popup: language menu (not implemented yet)"),
-                    UiEvent::Followup => tracing::info!("popup: follow-up (not implemented yet)"),
+                    UiEvent::Copy => {
+                        let reply = shared.copy_answer();
+                        tracing::info!(%reply, "popup: copy");
+                    }
+                    UiEvent::Pin(on) => {
+                        shared.set_pinned(on);
+                    }
+                    UiEvent::Language(code) => {
+                        let reply = shared.set_language(&code);
+                        tracing::info!(%reply, code, "popup: language picked");
+                    }
+                    UiEvent::Followup(text) => {
+                        let reply = shared.followup(&text);
+                        tracing::info!(%reply, "popup: follow-up");
+                    }
                     UiEvent::Tray(TrayAction::Quit) => shared.request_quit(),
                     UiEvent::Tray(TrayAction::Reload) => shared.reload_config(),
                     UiEvent::Tray(TrayAction::OpenConfig) => nirukta_platform_win::open_path(&shared.config_path()),

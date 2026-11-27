@@ -27,6 +27,8 @@ pub enum Event {
     /// Selection empty or region unreadable.
     InputFailed(ErrorKind),
     FirstDelta,
+    /// The user asked a follow-up question about a shown answer.
+    FollowUp,
     Done,
     Failed(ErrorKind),
     /// Popup closed (Esc, click away, auto-hide) or run cancelled.
@@ -43,6 +45,7 @@ impl Phase {
             (Reading, Event::InputReady) => Requesting,
             (Reading, Event::InputFailed(_)) => Error,
             (Requesting, Event::FirstDelta) => Streaming,
+            (Shown, Event::FollowUp) => Requesting,
             (Requesting | Streaming, Event::Done) => Shown,
             (Requesting | Streaming, Event::Failed(_)) => Error,
             (phase, _) => phase,
@@ -80,6 +83,13 @@ mod tests {
         assert_eq!(Phase::Error.on(Event::Command(Mode::Region)), Phase::Reading);
         assert_eq!(Phase::Error.on(Event::Dismiss), Phase::Idle);
         assert_eq!(Phase::Requesting.on(Event::Done), Phase::Shown);
+    }
+
+    #[test]
+    fn follow_up_reopens_a_shown_answer() {
+        assert_eq!(Phase::Shown.on(Event::FollowUp), Phase::Requesting);
+        assert_eq!(Phase::Idle.on(Event::FollowUp), Phase::Idle);
+        assert_eq!(Phase::Streaming.on(Event::FollowUp), Phase::Streaming);
     }
 
     #[test]

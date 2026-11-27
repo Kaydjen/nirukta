@@ -65,6 +65,8 @@ pub struct PopupConfig {
 #[serde(default)]
 pub struct LanguageConfig {
     pub target: String,
+    /// Codes offered by the popup's language menu.
+    pub choices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ impl Default for PopupConfig {
 
 impl Default for LanguageConfig {
     fn default() -> Self {
-        Self { target: "ru".into() }
+        Self { target: "ru".into(), choices: ["ru", "en", "pl", "uk", "de"].map(String::from).into() }
     }
 }
 
@@ -194,6 +196,9 @@ impl Config {
         if self.language.target.trim().is_empty() {
             return bad("[language] target is empty".into());
         }
+        if self.language.choices.is_empty() || self.language.choices.iter().any(|c| c.trim().is_empty()) {
+            return bad("[language] choices must list at least one language code".into());
+        }
         if self.engine.models.is_empty() {
             return bad("[engine] models must list at least one model".into());
         }
@@ -232,6 +237,7 @@ auto_hide_s = 0            # 0 = never
 
 [language]
 target = "ru"
+choices = ["ru", "en", "pl", "uk", "de"]   # offered by the language menu of the popup
 
 [engine]
 endpoint = "https://generativelanguage.googleapis.com"

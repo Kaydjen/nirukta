@@ -89,6 +89,9 @@ pub struct RequestRecord {
     pub key_hash: String,
     /// From the system instruction marker; `unknown` when absent.
     pub mode: String,
+    /// The whole system instruction (shows the target language and the follow-up note).
+    #[serde(default)]
+    pub system: String,
     pub has_image: bool,
     pub image: Option<ImageInfo>,
     pub user_text: Option<String>,
@@ -243,6 +246,7 @@ async fn generate(State(h): State<Handle>, Path(rest): Path<String>, headers: He
             model,
             key_hash: hex(&Sha256::digest(key.as_bytes())[..4]),
             mode: mode.clone(),
+            system: system.to_string(),
             has_image: image.is_some(),
             image,
             user_text: user_text.clone(),

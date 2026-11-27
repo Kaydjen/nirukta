@@ -20,7 +20,7 @@ pub use capture::WinSnapshot;
 pub use clipboard::{Clipboard, Snapshot};
 pub use overlay::WinRegionCapturer;
 pub use selection::{WinKeySender, WinSelectionReader, paste_back};
-pub use popup::{ErrorText, PopupInfo};
+pub use popup::{ErrorText, PopupEvent, PopupInfo};
 pub use ui::{HotkeyStatus, Ui, UiEvent};
 
 /// Makes the process per-monitor DPI aware (v2). Call before creating any window.

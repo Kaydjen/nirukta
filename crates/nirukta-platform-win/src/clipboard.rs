@@ -222,6 +222,17 @@ impl Clipboard {
         Ok(())
     }
 
+    /// Replaces the clipboard with `text` as an ordinary copy: no history-exclusion tags, so it
+    /// shows up in the clipboard history like any copy the user makes.
+    pub fn set_text_plain(&self, text: &str) -> PlatformResult<()> {
+        let _open = self.open()?;
+        // SAFETY: the clipboard is open and owned by our window.
+        unsafe { EmptyClipboard() }.map_err(err)?;
+        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.extend([0, 0]);
+        put(CF_UNICODETEXT, &bytes)
+    }
+
     /// Text on the clipboard, `None` when there is none.
     pub fn get_text(&self) -> PlatformResult<Option<String>> {
         let _open = self.open()?;

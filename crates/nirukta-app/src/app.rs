@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use nirukta_core::config::EngineConfig;
 use nirukta_core::platform::{CancelToken, Rect, ScreenSnapshot, TranslationEngine};
-use nirukta_core::{AnswerEvent, Config, ConfigStore, ErrorKind, Event, Input, Mode, Phase, Request, Section};
+use nirukta_core::{
+    AnswerEvent, Config, ConfigStore, ErrorKind, Event, Input, Mode, Phase, Request, Section, Turn, answer_plain_text,
+};
 use nirukta_engine_gemini::{GeminiEngine, default_usage_path};
 use nirukta_platform_win::{
     Clipboard, HotkeyStatus, Ui, WinRegionCapturer, WinSelectionReader, WinSnapshot, foreground_window, paste_back,
@@ -25,9 +27,42 @@ pub struct Services {
     pub clipboard: Clipboard,
 }
 
+/// One exchange of the popup's thread: the first answer (turn 0) and every follow-up after it.
+#[derive(Clone, Default)]
+struct TurnState {
+    /// What was asked: the selected text, `[screen region]`, or the follow-up question.
+    question: String,
+    sections: Vec<Section>,
+    done: bool,
+}
+
+/// Question text of a region run's first turn (the image itself is not text).
+const REGION_QUESTION: &str = "[screen region]";
+
+/// The answer as the model wrote it, for the thread sent with a follow-up.
+fn answer_for_model(sections: &[Section]) -> String {
+    sections.iter().map(|s| format!("[[{}]]\n{}\n", s.name, s.markdown.trim())).collect()
+}
+
+/// How a streamed answer gets onto the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Open {
+    /// A fresh popup.
+    Show,
+    /// The open popup starts over (language switch).
+    Restart,
+    /// The answer to a follow-up, appended to the open popup.
+    Follow,
+}
+
 /// What the commands of the running instance have done so far.
 #[derive(Default)]
 struct Run {
+    /// The input of the current run (the follow-ups and the language switch ask about it again).
+    input: Option<Input>,
+    /// The thread: turn 0 is the first answer.
+    turns: Vec<TurnState>,
+    pinned: bool,
     phase: Phase,
     last_command: Option<Mode>,
     last_text: Option<String>,
@@ -51,6 +86,39 @@ struct Run {
     capture_ms: Option<u64>,
 }
 
+impl Run {
+    /// Opens a section in the thread entry `turn` (and in the first answer's list when it is turn 0).
+    fn add_section(&mut self, turn: usize, name: &str) {
+        let section = Section { name: name.to_string(), markdown: String::new() };
+        if turn == 0 {
+            self.sections.push(section.clone());
+        }
+        if let Some(t) = self.turns.get_mut(turn) {
+            t.sections.push(section);
+        }
+    }
+
+    fn add_delta(&mut self, turn: usize, delta: &str) {
+        let body = || Section { name: "body".into(), markdown: String::new() };
+        if turn == 0 {
+            if self.sections.is_empty() {
+                self.sections.push(body());
+            }
+            if let Some(s) = self.sections.last_mut() {
+                s.markdown.push_str(delta);
+            }
+        }
+        if let Some(t) = self.turns.get_mut(turn) {
+            if t.sections.is_empty() {
+                t.sections.push(body());
+            }
+            if let Some(s) = t.sections.last_mut() {
+                s.markdown.push_str(delta);
+            }
+        }
+    }
+}
+
 /// Regions smaller than this (either side) cannot hold readable text.
 const MIN_REGION_PX: u32 = 8;
 
@@ -71,6 +139,10 @@ pub struct Shared {
     usage_path: Option<PathBuf>,
     hotkeys: Mutex<Vec<HotkeyStatus>>,
     generation: AtomicU64,
+    /// Target language picked in the popup's menu; wins over the config until the config's target changes.
+    lang_override: Mutex<Option<String>>,
+    /// The config target the override was chosen against.
+    applied_target: Mutex<Option<String>>,
     /// Number of configs applied so far (the state reports it, tests wait on it).
     applied: AtomicU64,
     cancel: Mutex<CancelToken>,
@@ -81,6 +153,8 @@ struct Command {
     cmd: String,
     /// `shot` only: where to save the PNG of the popup.
     path: Option<String>,
+    /// `followup`: the question; `lang`: the code; `pin`: `on` or `off`.
+    text: Option<String>,
     /// `region` only: `[x, y, w, h]` in physical screen pixels, skips the overlay.
     rect: Option<[i64; 4]>,
 }
@@ -106,6 +180,8 @@ impl Shared {
             usage_path,
             hotkeys: Mutex::default(),
             generation: AtomicU64::new(0),
+            lang_override: Mutex::new(None),
+            applied_target: Mutex::new(None),
             applied: AtomicU64::new(0),
             cancel: Mutex::default(),
         })
@@ -148,7 +224,17 @@ impl Shared {
     fn apply_services(&self, cfg: &Config) {
         let Some(services) = &self.services else { return };
         services.ui.set_popup_config(&cfg.popup);
-        services.ui.set_language(&cfg.language.target);
+        {
+            // A new target in the config file wins over the one picked in the popup.
+            let mut last = lock(&self.applied_target);
+            if last.as_deref() != Some(cfg.language.target.as_str()) {
+                *lock(&self.lang_override) = None;
+                *last = Some(cfg.language.target.clone());
+            }
+        }
+        let target = lock(&self.lang_override).clone().unwrap_or_else(|| cfg.language.target.clone());
+        services.ui.set_language(&target);
+        services.ui.set_languages(&cfg.language.choices);
         match cfg.hotkeys() {
             Ok(keys) => {
                 let statuses = services.ui.register_hotkeys(&keys);
@@ -191,6 +277,12 @@ impl Shared {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// The language answers are written in: the popup's pick, else the config.
+    fn target_lang(&self) -> String {
+        let picked = lock(&self.lang_override).clone();
+        picked.unwrap_or_else(|| lock(&self.store).current().language.target.clone())
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -295,12 +387,11 @@ impl Shared {
         if !self.is_current(generation) {
             return;
         }
-        let (target_lang, engine_cfg) = {
-            let store = lock(&self.store);
-            (store.current().language.target.clone(), store.current().engine.clone())
-        };
+        let (target_lang, engine_cfg) = (self.target_lang(), lock(&self.store).current().engine.clone());
         {
             let mut run = lock(&self.run);
+            run.input = Some(Input::Text(text.clone()));
+            run.turns = vec![TurnState { question: text.clone(), ..TurnState::default() }];
             run.last_text = Some(text.clone());
             run.selection_ms = Some(selection_ms);
             run.phase = run.phase.on(Event::InputReady);
@@ -314,7 +405,7 @@ impl Shared {
             s.ui.set_source(&text);
         }
         let request = Request { mode, input: Input::Text(text), target_lang, thread: vec![] };
-        self.stream_answer(engine, request, generation, token, started).await;
+        self.stream_answer(engine, request, generation, token, started, Open::Show).await;
     }
 
     /// Grabs the screen, lets the user pick a region (or takes `preset`), sends the PNG.
@@ -372,12 +463,11 @@ impl Shared {
             let detail = format!("region {}x{} is too small", screen.w, screen.h);
             return self.fail(generation, ErrorKind::UnreadableRegion, Some(detail));
         }
-        let (target_lang, engine_cfg) = {
-            let store = lock(&self.store);
-            (store.current().language.target.clone(), store.current().engine.clone())
-        };
+        let (target_lang, engine_cfg) = (self.target_lang(), lock(&self.store).current().engine.clone());
         {
             let mut run = lock(&self.run);
+            run.input = Some(Input::Png(png.clone()));
+            run.turns = vec![TurnState { question: REGION_QUESTION.into(), ..TurnState::default() }];
             run.png_size = Some((screen.w, screen.h));
             run.png_bytes = Some(png.len());
             run.phase = run.phase.on(Event::InputReady);
@@ -388,10 +478,11 @@ impl Shared {
             Err(e) => return self.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
         };
         let request = Request { mode: Mode::Region, input: Input::Png(png), target_lang, thread: vec![] };
-        self.stream_answer(engine, request, generation, token, started).await;
+        self.stream_answer(engine, request, generation, token, started, Open::Show).await;
     }
 
-    /// Shows the popup and streams the engine's answer into it and the state.
+    /// Shows the popup (or reuses it) and streams the engine's answer into it and the state.
+    /// `turn` is the thread entry the answer belongs to.
     async fn stream_answer(
         self: &Arc<Self>,
         engine: Arc<GeminiEngine>,
@@ -399,18 +490,30 @@ impl Shared {
         generation: u64,
         token: CancelToken,
         started: Instant,
+        open: Open,
     ) {
         let Some(services) = &self.services else { return };
-        services.ui.show(request.mode);
+        let turn = lock(&self.run).turns.len().saturating_sub(1);
+        match open {
+            Open::Show => services.ui.show(request.mode),
+            Open::Restart => {
+                let source = match &request.input {
+                    Input::Text(t) => Some(t.clone()),
+                    Input::Png(_) => None,
+                };
+                services.ui.restart(request.mode, source.as_deref());
+            }
+            Open::Follow => {}
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let me = self.clone();
-        let pump = tokio::task::spawn_blocking(move || me.pump(rx, generation, started));
+        let pump = tokio::task::spawn_blocking(move || me.pump(rx, generation, started, turn));
         engine.stream(request, tx, token).await;
         let _ = pump.await;
     }
 
     /// Feeds streamed events into the state and the popup.
-    fn pump(self: &Arc<Self>, rx: Receiver<AnswerEvent>, generation: u64, started: Instant) {
+    fn pump(self: &Arc<Self>, rx: Receiver<AnswerEvent>, generation: u64, started: Instant, turn: usize) {
         let mut seen_text = false;
         for event in rx {
             if !self.is_current(generation) {
@@ -422,21 +525,19 @@ impl Shared {
             let mut run = lock(&self.run);
             match &event {
                 AnswerEvent::SectionStart { name } => {
-                    run.sections.push(Section { name: name.clone(), markdown: String::new() });
+                    run.add_section(turn, name);
                 }
                 AnswerEvent::Delta(d) => {
-                    if run.sections.is_empty() {
-                        run.sections.push(Section { name: "body".into(), markdown: String::new() });
-                    }
-                    if let Some(s) = run.sections.last_mut() {
-                        s.markdown.push_str(d);
-                    }
+                    run.add_delta(turn, d);
                 }
                 AnswerEvent::SectionEnd => {}
                 AnswerEvent::Done => {
                     run.phase = run.phase.on(Event::Done);
+                    if let Some(t) = run.turns.get_mut(turn) {
+                        t.done = true;
+                    }
                     run.shown_ms = Some(started.elapsed().as_millis() as u64);
-                    tracing::info!(shown_ms = run.shown_ms, "answer complete");
+                    tracing::info!(shown_ms = run.shown_ms, turn, "answer complete");
                 }
                 AnswerEvent::Error(kind) => {
                     run.phase = run.phase.on(Event::Failed(*kind));
@@ -455,14 +556,159 @@ impl Shared {
         }
     }
 
+    /// Asks a follow-up question about the shown answer: the question and its answer join the card.
+    pub fn followup(self: &Arc<Self>, question: &str) -> Value {
+        let question = question.trim();
+        let (Some(services), Some(rt)) = (&self.services, &self.runtime) else {
+            return json!({"ok": false, "error": "no desktop services"});
+        };
+        if question.is_empty() {
+            return json!({"ok": false, "error": "the question is empty"});
+        }
+        let started = Instant::now();
+        let (mode, thread) = {
+            let mut run = lock(&self.run);
+            let (Some(mode), true) = (run.last_command, run.phase == Phase::Shown && run.input.is_some()) else {
+                return json!({"ok": false, "error": "nothing to ask about: no finished answer"});
+            };
+            let thread: Vec<Turn> = run
+                .turns
+                .iter()
+                .map(|t| Turn { question: t.question.clone(), answer: answer_for_model(&t.sections) })
+                .collect();
+            run.turns.push(TurnState { question: question.to_string(), ..TurnState::default() });
+            run.phase = run.phase.on(Event::FollowUp);
+            run.first_delta_ms = None;
+            run.shown_ms = None;
+            (mode, thread)
+        };
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = CancelToken::default();
+        {
+            let mut current = lock(&self.cancel);
+            current.cancel();
+            *current = token.clone();
+        }
+        services.ui.begin_followup(question);
+        let engine_cfg = lock(&self.store).current().engine.clone();
+        let request = Request { mode, input: Input::Text(question.to_string()), target_lang: self.target_lang(), thread };
+        let me = self.clone();
+        rt.spawn(async move {
+            match me.ensure_engine(&engine_cfg) {
+                Ok(engine) => me.stream_answer(engine, request, generation, token, started, Open::Follow).await,
+                Err(e) => me.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
+            }
+        });
+        json!({"ok": true})
+    }
+
+    /// Switches the target language: the button follows and the shown input is answered again.
+    pub fn set_language(self: &Arc<Self>, code: &str) -> Value {
+        let code = code.trim().to_ascii_lowercase();
+        if code.is_empty() {
+            return json!({"ok": false, "error": "lang needs a language code"});
+        }
+        *lock(&self.lang_override) = Some(code.clone());
+        let (Some(services), Some(rt)) = (&self.services, &self.runtime) else {
+            return json!({"ok": true, "rerun": false});
+        };
+        services.ui.set_language(&code);
+        let started = Instant::now();
+        let (mode, input) = {
+            let mut run = lock(&self.run);
+            let shown = matches!(run.phase, Phase::Shown | Phase::Streaming | Phase::Requesting);
+            let (Some(mode), Some(input), true) = (run.last_command, run.input.clone(), shown) else {
+                return json!({"ok": true, "rerun": false});
+            };
+            let first = run.turns.first().cloned().map(|t| TurnState { sections: vec![], done: false, ..t });
+            run.turns = first.into_iter().collect();
+            run.sections.clear();
+            run.last_error = None;
+            run.shown_ms = None;
+            run.first_delta_ms = None;
+            run.phase = run.phase.on(Event::Command(mode)).on(Event::InputReady);
+            (mode, input)
+        };
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = CancelToken::default();
+        {
+            let mut current = lock(&self.cancel);
+            current.cancel();
+            *current = token.clone();
+        }
+        let engine_cfg = lock(&self.store).current().engine.clone();
+        let request = Request { mode, input, target_lang: code, thread: vec![] };
+        let me = self.clone();
+        rt.spawn(async move {
+            match me.ensure_engine(&engine_cfg) {
+                Ok(engine) => me.stream_answer(engine, request, generation, token, started, Open::Restart).await,
+                Err(e) => me.fail(generation, ErrorKind::Other, Some(format!("engine: {e}"))),
+            }
+        });
+        json!({"ok": true, "rerun": true})
+    }
+
+    /// Puts the latest answer on the clipboard as plain text, like any copy the user makes.
+    pub fn copy_answer(&self) -> Value {
+        let Some(services) = &self.services else {
+            return json!({"ok": false, "error": "no desktop services"});
+        };
+        let text = {
+            let run = lock(&self.run);
+            run.turns.last().filter(|t| t.done).map(|t| answer_plain_text(&t.sections)).unwrap_or_default()
+        };
+        if text.is_empty() {
+            return json!({"ok": false, "error": "nothing to copy: no finished answer"});
+        }
+        match services.clipboard.set_text_plain(&text) {
+            Ok(()) => {
+                services.ui.flash_copied();
+                json!({"ok": true, "chars": text.chars().count()})
+            }
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        }
+    }
+
+    /// Pins or unpins the popup: a pinned popup is not hidden by `auto_hide_s`.
+    pub fn set_pinned(self: &Arc<Self>, on: bool) -> Value {
+        let (changed, shown, generation) = {
+            let mut run = lock(&self.run);
+            let changed = run.pinned != on;
+            run.pinned = on;
+            (changed, run.phase == Phase::Shown, self.generation.load(Ordering::Acquire))
+        };
+        if let Some(s) = &self.services {
+            s.ui.set_pinned(on);
+        }
+        if changed && !on && shown {
+            self.schedule_auto_hide(generation);
+        }
+        json!({"ok": true, "pinned": on})
+    }
+
+    /// Hides the popup `auto_hide_s` after the answer is complete, unless it is pinned
+    /// (unpinning starts the countdown again) or the user is working in it.
     fn schedule_auto_hide(self: &Arc<Self>, generation: u64) {
         let secs = lock(&self.store).current().popup.auto_hide_s;
         let (Some(rt), true) = (&self.runtime, secs > 0) else { return };
         let me = self.clone();
         rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(u64::from(secs))).await;
-            if me.is_current(generation) {
-                me.dismiss();
+            loop {
+                tokio::time::sleep(Duration::from_secs(u64::from(secs))).await;
+                if !me.is_current(generation) {
+                    return;
+                }
+                if lock(&me.run).pinned {
+                    return;
+                }
+                let busy = me.services.as_ref().is_some_and(|s| {
+                    let info = s.ui.info();
+                    info.field_active || info.menu_open
+                });
+                if !busy {
+                    me.dismiss();
+                    return;
+                }
             }
         });
     }
@@ -500,7 +746,7 @@ impl Shared {
 
     /// Handles one request line; the flag tells the caller to shut down after replying.
     pub async fn handle(self: &Arc<Self>, line: &str) -> (Value, bool) {
-        let Ok(Command { cmd, rect, path }) = serde_json::from_str(line) else {
+        let Ok(Command { cmd, rect, path, text }) = serde_json::from_str(line) else {
             return (json!({"ok": false, "error": "expected {\"cmd\": \"...\"}"}), false);
         };
         match cmd.as_str() {
@@ -525,6 +771,14 @@ impl Shared {
                 (json!({"ok": true, "phase": phase}), false)
             }
             "replace" => (self.replace().await, false),
+            "followup" => (self.followup(text.as_deref().unwrap_or_default()), false),
+            "lang" => (self.set_language(text.as_deref().unwrap_or_default()), false),
+            "copy" => (self.copy_answer(), false),
+            "pin" => match text.as_deref() {
+                Some("on") => (self.set_pinned(true), false),
+                Some("off") => (self.set_pinned(false), false),
+                _ => (json!({"ok": false, "error": "pin takes on or off"}), false),
+            },
             "shot" => {
                 let (Some(services), Some(path)) = (&self.services, path) else {
                     return (json!({"ok": false, "error": "shot needs a path and the desktop"}), false);
@@ -583,8 +837,30 @@ impl Shared {
         let info = self.services.as_ref().map(|s| s.ui.info());
         let rect = info.as_ref().and_then(|i| i.window);
         let r = |r: Option<Rect>| r.map(|r| json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h}));
+        let rects = |v: &[(&'static str, Rect)]| -> serde_json::Map<String, Value> {
+            v.iter().map(|(n, rc)| ((*n).to_string(), json!({"x": rc.x, "y": rc.y, "w": rc.w, "h": rc.h}))).collect()
+        };
         let popup = info.as_ref().map(|i| {
+            let groups: serde_json::Map<String, Value> = i
+                .group_rects
+                .iter()
+                .map(|(n, edge, rc)| ((*n).to_string(), json!({"edge": edge, "x": rc.x, "y": rc.y, "w": rc.w, "h": rc.h})))
+                .collect();
+            let menu_items: serde_json::Map<String, Value> = i
+                .menu_items
+                .iter()
+                .map(|(c, rc)| (c.clone(), json!({"x": rc.x, "y": rc.y, "w": rc.w, "h": rc.h})))
+                .collect();
             json!({
+                "layout": i.layout,
+                "pinned": i.pinned,
+                "menu_open": i.menu_open,
+                "field_active": i.field_active,
+                "ask_open": i.ask_open,
+                "copied": i.copied,
+                "widgets": rects(&i.widgets),
+                "group_rects": groups,
+                "menu_items": menu_items,
                 "shown": i.shown,
                 "hwnd": i.hwnd,
                 "scale": i.scale,
@@ -648,7 +924,13 @@ impl Shared {
             "config_path": store.path(),
             "config_error": store.last_error(),
             "popup_corner": cfg.popup.corner,
-            "target_lang": cfg.language.target,
+            "target_lang": lock(&self.lang_override).clone().unwrap_or_else(|| cfg.language.target.clone()),
+            "pinned": run.pinned,
+            "thread": run.turns.iter().map(|t| json!({
+                "question": t.question,
+                "answer": answer_plain_text(&t.sections),
+                "done": t.done,
+            })).collect::<Vec<_>>(),
             "hotkeys": self.hotkey_state(cfg, info.as_ref().is_some_and(|i| i.esc_grabbed)),
             "config_generation": self.applied.load(Ordering::Acquire),
             "error_view": info.as_ref().and_then(|i| i.error.as_ref()).map(|e| json!({"title": e.title, "body": e.body, "button": e.button})),

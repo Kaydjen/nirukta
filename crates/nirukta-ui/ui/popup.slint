@@ -1,8 +1,31 @@
 // The popup scene. It draws content only (text, icons, hairlines); the smoked-glass fill under
 // every card is made by the host from a blurred snapshot of the screen. All lengths are logical px.
 
+// One slide-out slot: the clip box it may be drawn in, its resting box, how far it is displaced
+// (hidden = tucked under the card) and its reveal progress. `col` = the column form of a side dock.
+export struct Slot {
+    cx: length,
+    cy: length,
+    cw: length,
+    ch: length,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    dx: length,
+    dy: length,
+    t: float,
+    col: bool,
+}
+
+export struct MenuItem {
+    code: string,
+    name: string,
+    selected: bool,
+}
+
 export struct Block {
-    // 0 title, 1 body, 2 lead text, 3 dim, 4 diff text
+    // 0 title, 1 body, 2 lead text, 3 dim, 4 diff text, 5 follow-up question
     kind: int,
     text: styled-text,
 }
@@ -56,26 +79,103 @@ component Action inherits Rectangle {
     }
 }
 
+// A clip box holding one glass group that slides under the card.
+component Shell inherits Rectangle {
+    in property <Slot> s;
+    x: root.s.cx;
+    y: root.s.cy;
+    width: root.s.cw;
+    height: root.s.ch;
+    clip: true;
+    Glass {
+        visible: root.s.t > 0.001;
+        x: root.s.x - root.s.cx + root.s.dx;
+        y: root.s.y - root.s.cy + root.s.dy;
+        width: root.s.w;
+        height: root.s.h;
+        opacity: root.s.t;
+        @children
+    }
+}
+
+// The follow-up input: an inset field and a send button.
+component AskRow inherits Rectangle {
+    in-out property <string> text <=> field.text;
+    callback send();
+    public function focus-field() {
+        field.focus();
+    }
+    public function unfocus() {
+        field.clear-focus();
+    }
+    Rectangle {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: parent.height - 16px;
+        border-radius: 7px;
+        background: #00000066;
+        border-width: 1px;
+        border-color: #ffffff0d;
+        if field.text == "": Text {
+            x: 12px;
+            width: parent.width - 52px;
+            text: "Ask about this\u{2026}";
+            color: #727272;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        field := TextInput {
+            x: 12px;
+            y: 0px;
+            width: parent.width - 52px;
+            height: parent.height;
+            color: #f4f4f4;
+            font-size: 13px;
+            vertical-alignment: center;
+            single-line: true;
+            selection-background-color: #ffffff33;
+            selection-foreground-color: #ffffff;
+            accepted => { root.send(); }
+        }
+        IconBtn {
+            x: parent.width - self.width - 2px;
+            y: (parent.height - self.height) / 2;
+            path: "M 2.5 8 L 13.5 2.5 L 10 13.5 L 7.5 9 Z M 13.5 2.5 L 7.5 9";
+            clicked => { root.send(); }
+        }
+    }
+}
+
 export component PopupScene inherits Window {
     background: transparent;
     default-font-size: 13px;
     default-font-family: "Segoe UI";
 
     // card position inside the window
+    in property <length> cx: 0px;
     in property <length> cy;
+    in property <length> cw;
     in property <length> ch;
-    // group sizes and slide-out distance
-    in property <length> top-h: 38px;
-    in property <length> ask-h: 46px;
-    in property <length> gap: 6px;
-    in property <length> slide: 40px;
-    in property <length> lang-w: 64px;
-    in property <length> act-w: 112px;
-    // reveal progress of the language group, the action group and the follow-up group (0..1)
-    in property <float> t-lang: 0;
-    in property <float> t-act: 0;
-    in property <float> t-ask: 0;
+    // the four slide-out slots: language, actions, follow-up group (row or button), follow-up row of a side layout
+    in property <Slot> lang-slot;
+    in property <Slot> act-slot;
+    in property <Slot> ask-slot;
+    in property <Slot> row-slot;
     in property <bool> pinned: false;
+    in property <bool> copied: false;
+    in property <bool> ask-open: false;
+
+    // language menu
+    in property <bool> menu-open: false;
+    in property <length> menu-x;
+    in property <length> menu-y;
+    in property <length> menu-w;
+    in property <length> menu-h;
+    in property <length> menu-pad: 5px;
+    in property <length> menu-head: 26px;
+    in property <length> menu-item-h: 28px;
+    in property <[MenuItem]> menu-items;
 
     in property <[Block]> blocks;
     in property <bool> failed: false;
@@ -86,6 +186,8 @@ export component PopupScene inherits Window {
     in property <string> err-title;
     in property <string> err-body;
     in property <string> err-button;
+    in-out property <string> ask-text;
+    in-out property <length> view-y <=> fl.content-y;
     out property <length> content-h: body.preferred-height;
     out property <length> scroll-y: -fl.content-y;
 
@@ -94,22 +196,30 @@ export component PopupScene inherits Window {
     callback copy();
     callback pin(bool);
     callback language();
-    callback followup();
+    callback pick-language(int);
+    callback ask-toggle();
+    callback send();
     callback error-action();
 
-    // ---- language group (top left) ----
-    Rectangle {
-        x: 0px;
-        y: root.cy - root.gap - root.top-h;
-        width: root.lang-w;
-        height: root.top-h + root.gap;
-        clip: true;
-        if root.t-lang > 0.001: Glass {
-            x: 0px;
-            y: (1 - root.t-lang) * root.slide;
-            width: root.lang-w;
-            height: root.top-h;
-            opacity: root.t-lang;
+    public function focus-field() {
+        if (root.ask-slot.col) {
+            row-ask.focus-field();
+        } else {
+            grp-ask.focus-field();
+        }
+    }
+    public function unfocus() {
+        row-ask.unfocus();
+        grp-ask.unfocus();
+    }
+
+    // ---- language group ----
+    Shell {
+        s: root.lang-slot;
+        Rectangle {
+            width: root.lang-slot.w;
+            height: root.lang-slot.h;
+        if !root.lang-slot.col: Rectangle {
             Text {
                 x: 14px;
                 text: root.lang-code;
@@ -134,88 +244,93 @@ export component PopupScene inherits Window {
                 clicked => { root.language(); }
             }
         }
+        if root.lang-slot.col: Rectangle {
+            x: (parent.width - 28px) / 2;
+            y: (parent.height - 28px) / 2;
+            width: 28px;
+            height: 28px;
+            border-radius: 6px;
+            background: lgc.has-hover || root.menu-open ? #ffffff14 : transparent;
+            Text {
+                text: root.lang-code;
+                color: lgc.has-hover || root.menu-open ? #f4f4f4 : #9c9c9c;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            lgc := TouchArea {
+                clicked => { root.language(); }
+            }
+        }
+        }
     }
 
-    // ---- action group (top right): pin, copy, close ----
-    Rectangle {
-        x: root.width - root.act-w;
-        y: root.cy - root.gap - root.top-h;
-        width: root.act-w;
-        height: root.top-h + root.gap;
-        clip: true;
-        if root.t-act > 0.001: Glass {
-            x: 0px;
-            y: (1 - root.t-act) * root.slide;
-            width: root.act-w;
-            height: root.top-h;
-            opacity: root.t-act;
+    // ---- action group: pin, copy, close ----
+    Shell {
+        s: root.act-slot;
+        Rectangle {
+        width: root.act-slot.w;
+        height: root.act-slot.h;
+        IconBtn {
+            x: root.act-slot.col ? (parent.width - self.width) / 2 : 7px;
+            y: root.act-slot.col ? 5px : (parent.height - self.height) / 2;
+            path: "M 6 2.5 H 10 M 7 2.5 V 6.5 L 4.5 9.5 H 11.5 L 9 6.5 V 2.5 M 8 9.5 V 13.5";
+            on: root.pinned;
+            clicked => { root.pin(!root.pinned); }
+        }
+        IconBtn {
+            x: root.act-slot.col ? (parent.width - self.width) / 2 : 41px;
+            y: root.act-slot.col ? 37px : (parent.height - self.height) / 2;
+            path: root.copied ? "M 3.5 8.5 L 6.5 11.5 L 12.5 4.5" : "M 6 5.5 H 12.5 V 13 H 6 Z M 3.5 10.5 V 3 H 10";
+            on: root.copied;
+            clicked => { root.copy(); }
+        }
+        IconBtn {
+            x: root.act-slot.col ? (parent.width - self.width) / 2 : 75px;
+            y: root.act-slot.col ? 69px : (parent.height - self.height) / 2;
+            path: "M 4 4 L 12 12 M 12 4 L 4 12";
+            clicked => { root.dismiss(); }
+        }
+        }
+    }
+
+    // ---- follow-up group: a row below the card, or a button of a side column ----
+    Shell {
+        s: root.ask-slot;
+        grp-ask := AskRow {
+            visible: !root.ask-slot.col;
+            text <=> root.ask-text;
+            send => { root.send(); }
+        }
+        Rectangle {
+            visible: root.ask-slot.col;
+            width: root.ask-slot.w;
+            height: root.ask-slot.h;
             IconBtn {
-                x: 7px;
+                x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                path: "M 6 2.5 H 10 M 7 2.5 V 6.5 L 4.5 9.5 H 11.5 L 9 6.5 V 2.5 M 8 9.5 V 13.5";
-                on: root.pinned;
-                clicked => { root.pin(!root.pinned); }
-            }
-            IconBtn {
-                x: 41px;
-                y: (parent.height - self.height) / 2;
-                path: "M 6 5.5 H 12.5 V 13 H 6 Z M 3.5 10.5 V 3 H 10";
-                clicked => { root.copy(); }
-            }
-            IconBtn {
-                x: 75px;
-                y: (parent.height - self.height) / 2;
-                path: "M 4 4 L 12 12 M 12 4 L 4 12";
-                clicked => { root.dismiss(); }
+                path: "M 2.5 3 H 13.5 V 10.5 H 8 L 5 13.5 V 10.5 H 2.5 Z";
+                on: root.ask-open;
+                clicked => { root.ask-toggle(); }
             }
         }
     }
 
-    // ---- follow-up group (below the card) ----
-    Rectangle {
-        x: 0px;
-        y: root.cy + root.ch;
-        width: root.width;
-        height: root.gap + root.ask-h;
-        clip: true;
-        if root.t-ask > 0.001: Glass {
-            x: 0px;
-            y: root.gap - (1 - root.t-ask) * root.slide;
-            width: root.width;
-            height: root.ask-h;
-            opacity: root.t-ask;
-            Rectangle {
-                x: 8px;
-                y: 8px;
-                width: parent.width - 16px;
-                height: parent.height - 16px;
-                border-radius: 7px;
-                background: #00000066;
-                border-width: 1px;
-                border-color: #ffffff0d;
-                Text {
-                    x: 12px;
-                    width: parent.width - 52px;
-                    text: "Ask about this\u{2026}";
-                    color: #727272;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                IconBtn {
-                    x: parent.width - self.width - 2px;
-                    y: (parent.height - self.height) / 2;
-                    path: "M 2.5 8 L 13.5 2.5 L 10 13.5 L 7.5 9 Z M 13.5 2.5 L 7.5 9";
-                    clicked => { root.followup(); }
-                }
-            }
+    // ---- follow-up row opened from a side button ----
+    Shell {
+        s: root.row-slot;
+        row-ask := AskRow {
+            text <=> root.ask-text;
+            send => { root.send(); }
         }
     }
 
     // ---- content card ----
     Rectangle {
-        x: 0px;
+        x: root.cx;
         y: root.cy;
-        width: root.width;
+        width: root.cw;
         height: root.ch;
 
         // hairline above the content; kept apart from the clipping rectangle
@@ -274,6 +389,19 @@ export component PopupScene inherits Window {
                             text: b.text;
                             default-color: #f4f4f4;
                             default-font-size: 15px;
+                        }
+                        if b.kind == 5: VerticalLayout {
+                            spacing: 8px;
+                            padding-top: 6px;
+                            Rectangle {
+                                height: 1px;
+                                background: #ffffff14;
+                            }
+                            StyledText {
+                                text: b.text;
+                                default-color: #9c9c9c;
+                                default-font-size: 13px;
+                            }
                         }
                     }
                     if root.loading: Rectangle {
@@ -334,6 +462,60 @@ export component PopupScene inherits Window {
             height: (parent.height - 12px) * (root.ch / body.preferred-height);
             border-radius: 1px;
             background: #ffffff33;
+        }
+    }
+
+    // ---- language menu, over everything ----
+    if root.menu-open: Rectangle {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: root.menu-w;
+        height: root.menu-h;
+        border-radius: 9px;
+        background: #0b0b0b;
+        border-width: 1px;
+        border-color: #ffffff1f;
+        Text {
+            x: 15px;
+            y: root.menu-pad;
+            height: root.menu-head;
+            text: "Translate into";
+            color: #5a5a5a;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        for item[i] in root.menu-items: Rectangle {
+            x: root.menu-pad;
+            y: root.menu-pad + root.menu-head + i * root.menu-item-h;
+            width: root.menu-w - 2 * root.menu-pad;
+            height: root.menu-item-h;
+            border-radius: 6px;
+            background: mi.has-hover ? #ffffff12 : transparent;
+            if item.selected: Rectangle {
+                x: 3px;
+                y: 7px;
+                width: 2px;
+                height: parent.height - 14px;
+                border-radius: 1px;
+                background: #f4f4f4;
+            }
+            Text {
+                x: 12px;
+                text: item.name;
+                color: (item.selected || mi.has-hover) ? #f4f4f4 : #dedede;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            Text {
+                x: parent.width - self.width - 12px;
+                text: item.code;
+                color: #5a5a5a;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            mi := TouchArea {
+                clicked => { root.pick-language(i); }
+            }
         }
     }
 }

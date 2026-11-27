@@ -7,6 +7,8 @@ pub const KIND_BODY: i32 = 1;
 pub const KIND_LEAD: i32 = 2;
 pub const KIND_DIM: i32 = 3;
 pub const KIND_DIFF: i32 = 4;
+/// A follow-up question the user asked.
+pub const KIND_ASK: i32 = 5;
 
 /// One display block: a kind (font and colour) and markdown text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,14 @@ pub fn error_view(kind: ErrorKind) -> ErrorView {
     }
 }
 
+/// A follow-up question with its streamed answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowTurn {
+    pub question: String,
+    pub sections: Vec<Section>,
+    pub done: bool,
+}
+
 /// The popup content as built from the answer events.
 #[derive(Debug, Clone)]
 pub struct Content {
@@ -63,6 +73,8 @@ pub struct Content {
     pub error: Option<ErrorKind>,
     /// The text the answer is about (proofread: marks the changes).
     pub source: Option<String>,
+    /// Follow-up questions asked after the first answer, oldest first.
+    pub followups: Vec<FollowTurn>,
 }
 
 /// Everything the scene needs to draw the content.
@@ -76,34 +88,43 @@ pub struct View {
 
 impl Content {
     pub fn new(mode: Mode, source: Option<String>) -> Content {
-        Content { mode, sections: vec![], done: false, error: None, source }
+        Content { mode, sections: vec![], done: false, error: None, source, followups: vec![] }
+    }
+
+    /// Appends a follow-up question; the next streamed events belong to its answer.
+    pub fn begin_followup(&mut self, question: &str) {
+        self.followups.push(FollowTurn { question: question.to_string(), sections: vec![], done: false });
     }
 
     pub fn apply(&mut self, event: &AnswerEvent) {
+        let (sections, done) = match self.followups.last_mut() {
+            Some(f) => (&mut f.sections, &mut f.done),
+            None => (&mut self.sections, &mut self.done),
+        };
         match event {
             AnswerEvent::SectionStart { name } => {
-                self.sections.push(Section { name: name.clone(), markdown: String::new() });
+                sections.push(Section { name: name.clone(), markdown: String::new() });
             }
             AnswerEvent::Delta(d) => {
-                if self.sections.is_empty() {
-                    self.sections.push(Section { name: "body".into(), markdown: String::new() });
+                if sections.is_empty() {
+                    sections.push(Section { name: "body".into(), markdown: String::new() });
                 }
-                if let Some(s) = self.sections.last_mut() {
+                if let Some(s) = sections.last_mut() {
                     s.markdown.push_str(d);
                 }
             }
             AnswerEvent::SectionEnd => {}
-            AnswerEvent::Done => self.done = true,
+            AnswerEvent::Done => *done = true,
             AnswerEvent::Error(kind) => self.error = Some(*kind),
         }
     }
 
-    fn section(&self, name: &str) -> Option<&Section> {
-        self.sections.iter().find(|s| s.name.eq_ignore_ascii_case(name))
-    }
-
     fn corrected(&self) -> Option<&str> {
-        self.section("corrected").map(|s| s.markdown.trim()).filter(|t| !t.is_empty())
+        self.sections
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case("corrected"))
+            .map(|s| s.markdown.trim())
+            .filter(|t| !t.is_empty())
     }
 
     /// The replace button shows for a finished proofread with corrected text.
@@ -115,41 +136,71 @@ impl Content {
         if let Some(kind) = self.error {
             return View { blocks: vec![], loading: false, has_replace: false, error: Some(error_view(kind)) };
         }
-        let mut blocks = vec![];
-        let mut push = |kind: i32, md: &str| {
-            let md = md.trim();
-            if !md.is_empty() {
-                blocks.push(BlockSpec { kind, markdown: md.to_string() });
-            }
-        };
-        for s in &self.sections {
-            let md = s.markdown.as_str();
-            match s.name.to_ascii_lowercase().as_str() {
-                "headword" => {
-                    let md = md.trim();
-                    match md.split_once('\n') {
-                        Some((first, rest)) => {
-                            push(KIND_TITLE, first);
-                            push(KIND_LEAD, rest);
-                        }
-                        None => push(KIND_TITLE, md),
-                    }
-                }
-                "senses" => push(KIND_BODY, md),
-                "examples" | "notes" | "changes" | "source" => push(KIND_DIM, md),
-                "translation" => push(KIND_LEAD, md),
-                "corrected" => {
-                    let marked = self.source.as_deref().filter(|_| self.done).map(|src| mark_changes(src, md.trim()));
-                    match marked {
-                        Some(m) => push(KIND_DIFF, &m),
-                        None => push(KIND_DIFF, &escape_md(md.trim())),
-                    }
-                }
-                _ => push(KIND_BODY, md),
-            }
+        let source = self.source.as_deref().filter(|_| self.done);
+        let mut blocks = section_blocks(&self.sections, source);
+        for f in &self.followups {
+            blocks.push(BlockSpec { kind: KIND_ASK, markdown: escape_md(f.question.trim()) });
+            blocks.extend(section_blocks(&f.sections, None));
         }
-        View { blocks, loading: !self.done, has_replace: self.has_replace(), error: None }
+        let finished = self.followups.last().map_or(self.done, |f| f.done);
+        View { blocks, loading: !finished, has_replace: self.has_replace() && self.followups.is_empty(), error: None }
     }
+}
+
+/// Display blocks of one answer; `source` (proofread, finished) marks the corrected text against it.
+fn section_blocks(sections: &[Section], source: Option<&str>) -> Vec<BlockSpec> {
+    let mut blocks = vec![];
+    let mut push = |kind: i32, md: &str| {
+        let md = md.trim();
+        if !md.is_empty() {
+            blocks.push(BlockSpec { kind, markdown: md.to_string() });
+        }
+    };
+    for s in sections {
+        let md = s.markdown.as_str();
+        match s.name.to_ascii_lowercase().as_str() {
+            "headword" => {
+                let md = md.trim();
+                match md.split_once('\n') {
+                    Some((first, rest)) => {
+                        push(KIND_TITLE, first);
+                        push(KIND_LEAD, rest);
+                    }
+                    None => push(KIND_TITLE, md),
+                }
+            }
+            "senses" => push(KIND_BODY, md),
+            "examples" | "notes" | "changes" | "source" => push(KIND_DIM, md),
+            "translation" => push(KIND_LEAD, md),
+            "corrected" => match source.map(|src| mark_changes(src, md.trim())) {
+                Some(m) => push(KIND_DIFF, &m),
+                None => push(KIND_DIFF, &escape_md(md.trim())),
+            },
+            _ => push(KIND_BODY, md),
+        }
+    }
+    blocks
+}
+
+/// English name of a language code for the language menu; unknown codes show as written.
+pub fn language_name(code: &str) -> String {
+    let name = match code.to_ascii_lowercase().as_str() {
+        "ru" => "Russian",
+        "en" => "English",
+        "uk" => "Ukrainian",
+        "pl" => "Polish",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "tr" => "Turkish",
+        "zh" => "Chinese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        _ => return code.to_string(),
+    };
+    name.to_string()
 }
 
 /// Escapes markdown control characters so model text is shown as written.
@@ -272,6 +323,23 @@ mod tests {
         );
         let kinds: Vec<i32> = c.view().blocks.iter().map(|b| b.kind).collect();
         assert_eq!(kinds, [KIND_TITLE, KIND_LEAD, KIND_BODY, KIND_DIM]);
+    }
+
+    #[test]
+    fn follow_up_answers_append_below_the_first() {
+        let mut c = feed(Mode::Translate, &[sec("translation"), d("Привет"), AnswerEvent::Done], None);
+        c.begin_followup("is it formal?");
+        let v = c.view();
+        assert!(v.loading, "the follow-up answer is pending");
+        assert_eq!(v.blocks.last().map(|b| b.kind), Some(KIND_ASK));
+        c.apply(&sec("translation"));
+        c.apply(&d("Да"));
+        c.apply(&AnswerEvent::Done);
+        let v = c.view();
+        assert!(!v.loading);
+        let kinds: Vec<i32> = v.blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, [KIND_LEAD, KIND_ASK, KIND_LEAD]);
+        assert_eq!(v.blocks[0].markdown, "Привет", "the first answer is untouched");
     }
 
     #[test]

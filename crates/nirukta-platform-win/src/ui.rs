@@ -17,27 +17,28 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ, ScreenToClient};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    UnregisterHotKey,
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HICON, ICONINFO,
-    IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO,
+    IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
+    WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
     WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use nirukta_ui::SceneEvent;
+use nirukta_ui::SceneKey;
 
-use crate::popup::{PopupInfo, PopupWin, TICK_IDLE_MS};
+use crate::popup::{PopupEvent, PopupInfo, PopupWin, TICK_IDLE_MS};
 
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
@@ -62,10 +63,10 @@ pub enum UiEvent {
     Copy,
     /// Pin button; the new state.
     Pin(bool),
-    /// Language button of the popup.
-    LanguageMenu,
-    /// Send button of the follow-up row.
-    Followup,
+    /// A language of the popup's menu was picked (its code).
+    Language(String),
+    /// A follow-up question was sent from the popup.
+    Followup(String),
     /// The error card's button; which error it was showing.
     ErrorAction(ErrorKind),
 }
@@ -85,7 +86,12 @@ enum Cmd {
     Register(Box<ParsedHotkeys>, Sender<Vec<HotkeyStatus>>),
     Config(Box<PopupConfig>),
     Language(String),
+    Languages(Vec<String>),
     Source(String),
+    Pinned(bool),
+    Copied,
+    BeginFollowup(String),
+    Restart(Mode, Option<String>),
     Show(Mode),
     Apply(AnswerEvent),
     Hide,
@@ -144,6 +150,31 @@ impl Ui {
     /// Target language code shown on the language button.
     pub fn set_language(&self, code: &str) {
         self.send(Cmd::Language(code.to_string()));
+    }
+
+    /// Language codes the popup's menu offers.
+    pub fn set_languages(&self, codes: &[String]) {
+        self.send(Cmd::Languages(codes.to_vec()));
+    }
+
+    /// Sets the pin state of the shown popup (the pin button follows).
+    pub fn set_pinned(&self, on: bool) {
+        self.send(Cmd::Pinned(on));
+    }
+
+    /// Shows the check mark on the copy button.
+    pub fn flash_copied(&self) {
+        self.send(Cmd::Copied);
+    }
+
+    /// Appends a follow-up question to the shown card; the next events are its answer.
+    pub fn begin_followup(&self, question: &str) {
+        self.send(Cmd::BeginFollowup(question.to_string()));
+    }
+
+    /// Starts the shown popup's content over without re-showing it.
+    pub fn restart(&self, mode: Mode, source: Option<&str>) {
+        self.send(Cmd::Restart(mode, source.map(String::from)));
     }
 
     /// The text the next answer is about (proofread marks its changes against it).
@@ -241,6 +272,10 @@ struct State {
     events: Sender<UiEvent>,
     info: Arc<Mutex<PopupInfo>>,
     inner: RefCell<Option<Inner>>,
+    /// Window that had the focus before the follow-up field took it (raw handle, 0 = none).
+    prev_fg: Cell<isize>,
+    /// First half of a surrogate pair typed into the field.
+    high: Cell<u16>,
 }
 
 fn hwnd(raw: isize) -> HWND {
@@ -257,6 +292,8 @@ fn run(rx: Receiver<Cmd>, events: Sender<UiEvent>, info: Arc<Mutex<PopupInfo>>, 
         events,
         info,
         inner: RefCell::new(None),
+        prev_fg: Cell::new(0),
+        high: Cell::new(0),
     });
     let state: &'static State = Box::leak(state);
     // SAFETY: classic window setup on this thread; the leaked state outlives every window.
@@ -354,10 +391,27 @@ unsafe extern "system" fn main_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
             WM_HOTKEY => {
                 let id = wparam.0 as i32;
                 if id == ESC_ID {
-                    hide_popup(st);
-                    let _ = st.events.send(UiEvent::Dismissed);
-                } else if let Some(mode) = inner(st).registered.iter().find(|b| b.id == id).map(|b| b.mode) {
-                    let foreground = GetForegroundWindow().0 as isize;
+                    let (field, menu) = {
+                        let inn = inner(st);
+                        (inn.popup.field_active(), inn.popup.menu_open())
+                    };
+                    if field {
+                        release_field(st, true);
+                    } else if menu {
+                        inner(st).popup.close_menu();
+                        publish(st);
+                    } else {
+                        hide_popup(st);
+                        let _ = st.events.send(UiEvent::Dismissed);
+                    }
+                } else if let Some(mode) = hotkey_mode(st, id) {
+                    // A hotkey pressed while the follow-up field has the keyboard acts on the window behind it.
+                    let mut foreground = GetForegroundWindow().0 as isize;
+                    let field = inner(st).popup.field_active();
+                    if field {
+                        foreground = st.prev_fg.get();
+                        release_field(st, true);
+                    }
                     let _ = st.events.send(UiEvent::Hotkey { mode, foreground });
                 }
                 LRESULT(0)
@@ -387,27 +441,97 @@ unsafe extern "system" fn main_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
     }
 }
 
+/// The mode bound to hotkey `id`.
+fn hotkey_mode(st: &State, id: i32) -> Option<Mode> {
+    inner(st).registered.iter().find(|b| b.id == id).map(|b| b.mode)
+}
+
 fn client_xy(lparam: LPARAM) -> (i32, i32) {
     ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
-/// Sends what the scene reported (clicks) to the app.
-fn forward(st: &State, events: Vec<SceneEvent>) {
+/// Sends what the popup reported (clicks, keys) to the app.
+fn forward(st: &State, events: Vec<PopupEvent>) {
     for e in events {
         let ev = match e {
-            SceneEvent::Close => UiEvent::Dismissed,
-            SceneEvent::Replace => UiEvent::Replace,
-            SceneEvent::Copy => UiEvent::Copy,
-            SceneEvent::Pin(on) => UiEvent::Pin(on),
-            SceneEvent::Language => UiEvent::LanguageMenu,
-            SceneEvent::Followup => UiEvent::Followup,
-            SceneEvent::ErrorAction => match inner(st).error {
+            PopupEvent::Close => UiEvent::Dismissed,
+            PopupEvent::Replace => UiEvent::Replace,
+            PopupEvent::Copy => UiEvent::Copy,
+            PopupEvent::Pin(on) => UiEvent::Pin(on),
+            PopupEvent::Language(code) => UiEvent::Language(code),
+            PopupEvent::Followup(text) => {
+                // The question is sent: the keyboard goes back to the window the user was in.
+                release_field(st, true);
+                UiEvent::Followup(text)
+            }
+            PopupEvent::ErrorAction => match inner(st).error {
                 Some(kind) => UiEvent::ErrorAction(kind),
                 None => continue,
             },
         };
         let _ = st.events.send(ev);
     }
+}
+
+/// Brings `target` to the front: the input queues are attached to the current foreground
+/// thread for the call, which lets the system accept the request.
+fn force_foreground(target: HWND) {
+    // SAFETY: plain Win32 calls on windows of this session.
+    unsafe {
+        let front = GetForegroundWindow();
+        let front_thread = GetWindowThreadProcessId(front, None);
+        let me = GetCurrentThreadId();
+        let attached = front_thread != 0 && front_thread != me && AttachThreadInput(me, front_thread, true).as_bool();
+        let _ = SetForegroundWindow(target);
+        let _ = SetFocus(Some(target));
+        if attached {
+            let _ = AttachThreadInput(me, front_thread, false);
+        }
+    }
+}
+
+/// The follow-up field takes the keyboard: the popup window becomes the active one.
+fn activate_field(st: &State) {
+    let popup = hwnd(st.popup.get());
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() };
+    if front != popup && !front.0.is_null() {
+        st.prev_fg.set(front.0 as isize);
+    }
+    force_foreground(popup);
+    inner(st).popup.set_field_active(true);
+    publish(st);
+}
+
+/// The follow-up field lets go of the keyboard; `restore` returns it to the window that had it before.
+fn release_field(st: &State, restore: bool) {
+    let was = {
+        let mut inn = inner(st);
+        let was = inn.popup.field_active();
+        inn.popup.set_field_active(false);
+        was
+    };
+    let prev = st.prev_fg.replace(0);
+    // SAFETY: IsWindow accepts any handle value.
+    if restore && was && prev != 0 && unsafe { IsWindow(Some(hwnd(prev))) }.as_bool() {
+        force_foreground(hwnd(prev));
+    }
+    publish(st);
+}
+
+fn scene_key(vk: u32) -> Option<SceneKey> {
+    Some(match vk {
+        0x08 => SceneKey::Backspace,
+        0x2E => SceneKey::Delete,
+        0x25 => SceneKey::Left,
+        0x27 => SceneKey::Right,
+        0x24 => SceneKey::Home,
+        0x23 => SceneKey::End,
+        0x0D => SceneKey::Return,
+        0x10 => SceneKey::Shift,
+        0x11 => SceneKey::Control,
+        _ => return None,
+    })
 }
 
 unsafe extern "system" fn popup_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -422,7 +546,7 @@ unsafe extern "system" fn popup_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
                 let Ok(mut guard) = st.inner.try_borrow_mut() else { return LRESULT(0) };
                 let Some(inner) = guard.as_mut() else { return LRESULT(0) };
                 let (x, y) = client_xy(lparam);
-                let events = match msg {
+                let events: Vec<PopupEvent> = match msg {
                     WM_MOUSEMOVE => {
                         let (ev, track) = inner.popup.mouse_move(x, y);
                         if track {
@@ -451,8 +575,66 @@ unsafe extern "system" fn popup_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
                         vec![]
                     }
                 };
+                let focus = inner.popup.take_focus_request();
                 drop(guard);
                 forward(st, events);
+                match focus {
+                    Some(true) => activate_field(st),
+                    Some(false) => release_field(st, true),
+                    None => {}
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let Ok(mut guard) = st.inner.try_borrow_mut() else { return LRESULT(0) };
+                let Some(inner) = guard.as_mut() else { return LRESULT(0) };
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let vk = wparam.0 as u32;
+                let ctrl = GetKeyState(0x11) < 0;
+                let events = match scene_key(vk) {
+                    Some(key) => inner.popup.key(key, down),
+                    // shortcuts of the field: Ctrl+A (select all), Ctrl+Z, ...
+                    None if down && ctrl && (0x41..=0x5A).contains(&vk) => {
+                        inner.popup.key_text(&char::from_u32(vk + 32).unwrap_or('a').to_string())
+                    }
+                    None => vec![],
+                };
+                drop(guard);
+                forward(st, events);
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                let unit = wparam.0 as u16;
+                let text = match unit {
+                    0xD800..=0xDBFF => {
+                        st.high.set(unit);
+                        return LRESULT(0);
+                    }
+                    0xDC00..=0xDFFF => {
+                        let high = st.high.replace(0);
+                        String::from_utf16_lossy(&[high, unit])
+                    }
+                    u if u < 0x20 || u == 0x7F => return LRESULT(0),
+                    u => String::from_utf16_lossy(&[u]),
+                };
+                let Ok(mut guard) = st.inner.try_borrow_mut() else { return LRESULT(0) };
+                let Some(inner) = guard.as_mut() else { return LRESULT(0) };
+                let events = inner.popup.key_text(&text);
+                drop(guard);
+                forward(st, events);
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                // Deactivated because the user clicked elsewhere: the field gives up its focus,
+                // the window that got the click keeps the keyboard.
+                if wparam.0 & 0xFFFF == 0
+                    && let Ok(mut guard) = st.inner.try_borrow_mut()
+                    && let Some(inner) = guard.as_mut()
+                    && inner.popup.field_active()
+                {
+                    inner.popup.set_field_active(false);
+                    st.prev_fg.set(0);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(window, msg, wparam, lparam),
@@ -501,6 +683,15 @@ fn drain(st: &State) {
             }
             Cmd::Config(cfg) => inner(st).popup.set_config(&cfg),
             Cmd::Language(code) => inner(st).popup.set_language(&code),
+            Cmd::Languages(codes) => inner(st).popup.set_languages(&codes),
+            Cmd::Pinned(on) => inner(st).popup.set_pinned(on),
+            Cmd::Copied => inner(st).popup.flash_copied(),
+            Cmd::BeginFollowup(q) => inner(st).popup.begin_followup(&q),
+            Cmd::Restart(mode, source) => {
+                let mut inn = inner(st);
+                inn.error = None;
+                inn.popup.restart(mode, source);
+            }
             Cmd::Source(text) => inner(st).pending_source = Some(text),
             Cmd::Show(mode) => {
                 begin_show(st, mode);
@@ -665,6 +856,7 @@ fn begin_show(st: &State, mode: Mode) {
 }
 
 fn hide_popup(st: &State) {
+    release_field(st, true);
     let main = hwnd(st.main.get());
     let mut inn = inner(st);
     inn.popup.hide();

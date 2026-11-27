@@ -5,10 +5,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, SharedString, StyledText, VecModel};
 
 use crate::content::View;
+use crate::geometry::Rf;
 
 slint::include_modules!();
 
@@ -19,9 +20,68 @@ pub enum SceneEvent {
     Replace,
     Copy,
     Pin(bool),
+    /// The language button was clicked (the host opens or closes the menu).
     Language,
+    /// A language menu item was picked (index in the list the host gave).
+    PickLanguage(usize),
+    /// The ask button of a side column was clicked.
+    AskToggle,
+    /// Enter or the send button in the follow-up field.
     Followup,
     ErrorAction,
+}
+
+/// A key the follow-up field understands, beyond typed characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneKey {
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+    Return,
+    Shift,
+    Control,
+}
+
+/// One slide-out slot as the scene draws it (window coordinates, logical px).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SlotView {
+    pub clip: Rf,
+    pub rest: Rf,
+    /// Displacement from the resting place while sliding.
+    pub dx: f32,
+    pub dy: f32,
+    pub t: f32,
+    pub col: bool,
+}
+
+impl SlotView {
+    fn to_slot(self) -> Slot {
+        Slot {
+            cx: self.clip.x,
+            cy: self.clip.y,
+            cw: self.clip.w,
+            ch: self.clip.h,
+            x: self.rest.x,
+            y: self.rest.y,
+            w: self.rest.w,
+            h: self.rest.h,
+            dx: self.dx,
+            dy: self.dy,
+            t: self.t,
+            col: self.col,
+        }
+    }
+}
+
+/// An entry of the language menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub code: String,
+    pub name: String,
+    pub selected: bool,
 }
 
 thread_local! {
@@ -70,7 +130,16 @@ impl Scene {
         ui.on_replace(push(SceneEvent::Replace));
         ui.on_copy(push(SceneEvent::Copy));
         ui.on_language(push(SceneEvent::Language));
-        ui.on_followup(push(SceneEvent::Followup));
+        ui.on_ask_toggle(push(SceneEvent::AskToggle));
+        ui.on_send(push(SceneEvent::Followup));
+        ui.set_menu_pad(crate::geometry::MENU_PAD);
+        ui.set_menu_head(crate::geometry::MENU_HEAD);
+        ui.set_menu_item_h(crate::geometry::MENU_ITEM);
+        ui.set_menu_w(crate::geometry::MENU_W);
+        {
+            let events = events.clone();
+            ui.on_pick_language(move |i| events.borrow_mut().push(SceneEvent::PickLanguage(i.max(0) as usize)));
+        }
         ui.on_error_action(push(SceneEvent::ErrorAction));
         {
             let events = events.clone();
@@ -133,15 +202,88 @@ impl Scene {
         self.ui.get_scroll_y()
     }
 
-    pub fn set_card(&self, y: f32, h: f32) {
-        self.ui.set_cy(y);
-        self.ui.set_ch(h);
+    pub fn set_card(&self, r: Rf) {
+        self.ui.set_cx(r.x);
+        self.ui.set_cy(r.y);
+        self.ui.set_cw(r.w);
+        self.ui.set_ch(r.h);
     }
 
-    pub fn set_reveal(&self, t: [f32; 3]) {
-        self.ui.set_t_lang(t[0]);
-        self.ui.set_t_act(t[1]);
-        self.ui.set_t_ask(t[2]);
+    /// The four slots: language, actions, follow-up group, follow-up row of a side layout.
+    pub fn set_slots(&self, slots: [SlotView; 4]) {
+        self.ui.set_lang_slot(slots[0].to_slot());
+        self.ui.set_act_slot(slots[1].to_slot());
+        self.ui.set_ask_slot(slots[2].to_slot());
+        self.ui.set_row_slot(slots[3].to_slot());
+    }
+
+    pub fn set_flags(&self, pinned: bool, copied: bool, ask_open: bool) {
+        self.ui.set_pinned(pinned);
+        self.ui.set_copied(copied);
+        self.ui.set_ask_open(ask_open);
+    }
+
+    /// Shows or hides the language menu; `rect` is its box in the window.
+    pub fn set_menu(&self, open: bool, rect: Rf, entries: &[MenuEntry]) {
+        self.ui.set_menu_x(rect.x);
+        self.ui.set_menu_y(rect.y);
+        self.ui.set_menu_w(rect.w);
+        self.ui.set_menu_h(rect.h);
+        let items: Vec<MenuItem> = entries
+            .iter()
+            .map(|e| MenuItem { code: e.code.as_str().into(), name: e.name.as_str().into(), selected: e.selected })
+            .collect();
+        self.ui.set_menu_items(ModelRc::new(VecModel::from(items)));
+        self.ui.set_menu_open(open);
+    }
+
+    /// Text typed into the follow-up field.
+    pub fn ask_text(&self) -> String {
+        self.ui.get_ask_text().to_string()
+    }
+
+    pub fn set_ask_text(&self, text: &str) {
+        self.ui.set_ask_text(text.into());
+    }
+
+    /// Gives the follow-up field keyboard focus (the host activates the window).
+    pub fn focus_field(&self) {
+        self.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        self.ui.invoke_focus_field();
+    }
+
+    pub fn unfocus_field(&self) {
+        self.ui.invoke_unfocus();
+        self.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(false));
+    }
+
+    /// A typed character (or a few) for the focused field.
+    pub fn key_text(&self, text: &str) {
+        let t = SharedString::from(text);
+        self.ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        self.ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+    }
+
+    pub fn key(&self, key: SceneKey, down: bool) {
+        let k = match key {
+            SceneKey::Backspace => Key::Backspace,
+            SceneKey::Delete => Key::Delete,
+            SceneKey::Left => Key::LeftArrow,
+            SceneKey::Right => Key::RightArrow,
+            SceneKey::Home => Key::Home,
+            SceneKey::End => Key::End,
+            SceneKey::Return => Key::Return,
+            SceneKey::Shift => Key::Shift,
+            SceneKey::Control => Key::Control,
+        };
+        let text: SharedString = k.into();
+        let ev = if down { WindowEvent::KeyPressed { text } } else { WindowEvent::KeyReleased { text } };
+        self.ui.window().dispatch_event(ev);
+    }
+
+    /// Scrolls the card to the end of its content (`card_h` = visible height).
+    pub fn scroll_to_end(&self, content_h: f32, card_h: f32) {
+        self.ui.set_view_y(-(content_h - card_h).max(0.0));
     }
 
     /// Renders what changed into `buf` (`stride` pixels per row); returns the dirty box in px.

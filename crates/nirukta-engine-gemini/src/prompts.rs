@@ -17,6 +17,17 @@ impl PromptKind {
     /// Picks the prompt of a request: images are read, proofread stays proofread,
     /// other text is a lookup (word) or a translation (phrase).
     pub fn of(request: &Request) -> Self {
+        // A follow-up keeps the kind of the conversation: its input is a question, not text to translate.
+        if let Some(first) = request.thread.first() {
+            return match request.mode {
+                Mode::Region => Self::Region,
+                Mode::Proofread => Self::Proofread,
+                Mode::Translate => match classify(&first.question) {
+                    TextKind::Lookup => Self::Lookup,
+                    TextKind::Translate => Self::Translate,
+                },
+            };
+        }
         match (&request.input, request.mode) {
             (Input::Png(_), _) => Self::Region,
             (Input::Text(_), Mode::Proofread) => Self::Proofread,
@@ -110,6 +121,9 @@ mod tests {
         assert_eq!(PromptKind::of(&req(Mode::Translate, Input::Text("a whole sentence here.".into()))), PromptKind::Translate);
         assert_eq!(PromptKind::of(&req(Mode::Proofread, Input::Text("word".into()))), PromptKind::Proofread);
         assert_eq!(PromptKind::of(&req(Mode::Region, Input::Png(vec![1]))), PromptKind::Region);
+        let mut follow = req(Mode::Translate, Input::Text("what does it mean here?".into()));
+        follow.thread = vec![nirukta_core::Turn { question: "word".into(), answer: "x".into() }];
+        assert_eq!(PromptKind::of(&follow), PromptKind::Lookup);
     }
 
     #[test]

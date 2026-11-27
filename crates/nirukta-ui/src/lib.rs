@@ -7,7 +7,7 @@ pub mod geometry;
 pub mod glass;
 mod scene;
 
-pub use content::{BlockSpec, Content, ErrorView, View, error_view};
-pub use geometry::{Dwell, Frame, GROUPS, Group, Rf, Slide};
+pub use content::{BlockSpec, Content, ErrorView, FollowTurn, View, error_view, language_name};
+pub use geometry::{Dwell, Edge, Form, Frame, GROUPS, Group, Rf, Slide};
 pub use glass::{Shape, build_glass, compose, union};
-pub use scene::{Px, Scene, SceneEvent};
+pub use scene::{MenuEntry, Px, Scene, SceneEvent, SceneKey, SlotView};

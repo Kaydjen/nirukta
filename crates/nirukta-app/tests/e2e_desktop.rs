@@ -1673,3 +1673,265 @@ fn s_hot_reload_hotkeys() {
     assert_eq!(s["phase"], "shown");
     hide_and_wait(&app);
 }
+
+// ---------------------------------------------------------------- follow-up, language, copy, pin (step 8)
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY};
+
+const VK_RETURN: u16 = 0x0D;
+
+/// Types `text` into the focused window with unicode key events (layout independent).
+fn type_text(text: &str) {
+    for unit in text.encode_utf16() {
+        for up in [false, true] {
+            let flags = if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE };
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+            };
+            // SAFETY: one fully initialized INPUT and its real size.
+            unsafe {
+                SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            }
+            sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+/// Resting rectangle of a popup widget from the state (physical screen px).
+fn widget(state: &Value, name: &str) -> Rect {
+    let v = &state["popup"]["widgets"][name];
+    assert!(v.is_object(), "no widget `{name}` in the state: {}", state["popup"]);
+    rect_of(v)
+}
+
+/// A real left click on the middle of `r`.
+fn click_rect(r: Rect) {
+    let (x, y) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+    mouse_to(x, y);
+    sleep(Duration::from_millis(60));
+    mouse_button(true);
+    mouse_button(false);
+    sleep(Duration::from_millis(120));
+}
+
+fn key_tap(vk: u16) {
+    input::key(vk, false);
+    sleep(Duration::from_millis(30));
+    input::key(vk, true);
+    sleep(Duration::from_millis(60));
+}
+
+fn shot_named(app: &App, name: &str) {
+    let path = PathBuf::from(r"c:\_src\nirukta\.ai\design\app-shots").join(format!("{name}.png"));
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let reply = app.cli(&format!("shot {}", path.display()));
+    assert_eq!(reply["ok"], true, "shot {name}: {reply}");
+    println!("[shot] {}", path.display());
+}
+
+const ALWAYS: &str = "bars_always_visible = true";
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn t_followup_thread_and_focus() {
+    preflight();
+    let app = App::start_cfg(None, ALWAYS);
+    let text = "Follow-up probe sentence, please.";
+    let (notepad, state) = show_translation(&app, text, "t1");
+    assert_eq!(state["popup"]["layout"], "def");
+    assert_eq!(state["thread"].as_array().unwrap().len(), 1, "{}", state["thread"]);
+    assert_eq!(state["foreground_now"].as_i64(), Some(raw(notepad.hwnd)), "the popup must not take focus by itself");
+    let before = app._mock.requests().len();
+
+    // click into the field: the popup is activated and gets the keys
+    click_rect(widget(&state, "followup"));
+    let s = app.wait_for("field active", 5, |s| s["popup"]["field_active"] == true);
+    assert_ne!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)), "the popup must be in front while the field is used");
+    let popup_hwnd = s["popup"]["hwnd"].as_i64().unwrap();
+    assert_eq!(s["foreground_now"].as_i64(), Some(popup_hwnd), "the popup window is the foreground window");
+
+    // Esc leaves the field and gives the focus back, the popup stays
+    key_tap(VK_ESCAPE);
+    let s = app.wait_for("field released", 5, |s| s["popup"]["field_active"] == false);
+    assert_eq!(s["popup_visible"], true, "Esc in the field must not close the popup");
+    let s = app.wait_for("notepad back in front", 5, |s| s["foreground_now"].as_i64() == Some(raw(notepad.hwnd)));
+    assert_eq!(s["popup"]["shown"], true);
+
+    // ask for real: click, type (unicode), Enter
+    click_rect(widget(&s, "followup"));
+    app.wait_for("field active again", 5, |s| s["popup"]["field_active"] == true);
+    let question = "почему так? is it formal";
+    type_text(question);
+    sleep(Duration::from_millis(150));
+    key_tap(VK_RETURN);
+    let s = app.wait_for("follow-up answered", 30, |s| {
+        s["phase"] == "shown" && s["thread"].as_array().is_some_and(|t| t.len() == 2 && t[1]["done"] == true)
+    });
+    let thread = s["thread"].as_array().unwrap();
+    assert_eq!(thread[0]["question"].as_str().map(str::trim), Some(text));
+    assert_eq!(thread[1]["question"], question, "the typed text arrived intact: {thread:?}");
+    assert!(thread[1]["answer"].as_str().unwrap().contains(question), "the mock echoes the question: {thread:?}");
+    let reqs = app._mock.requests();
+    assert_eq!(reqs.len(), before + 1, "exactly one more request");
+    let last = reqs.last().unwrap();
+    assert_eq!(last.contents, 3, "the earlier turn (question + answer) travels with the follow-up");
+    assert_eq!(last.user_text.as_deref(), Some(question));
+    assert!(last.system.contains("continues the conversation"), "{}", last.system);
+    assert_eq!(s["sections"].as_array().unwrap().iter().filter(|x| x["name"] == "translation").count(), 1, "the first answer stays as it was");
+    assert_eq!(s["popup"]["shown"], true);
+
+    // after sending, the keyboard is back in Notepad
+    let s = app.wait_for("notepad in front after sending", 5, |s| s["foreground_now"].as_i64() == Some(raw(notepad.hwnd)));
+    assert_eq!(s["popup"]["field_active"], false);
+    sleep(Duration::from_millis(300));
+    shot_named(&app, "step8-thread");
+    app.cli("hide");
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn u_language_menu_switch() {
+    preflight();
+    let app = App::start_cfg(None, ALWAYS);
+    let (_notepad, state) = show_translation(&app, "Language probe sentence, please.", "u1");
+    assert_eq!(state["target_lang"], "ru");
+    let before = app._mock.requests().len();
+    let first = app._mock.requests().last().cloned().unwrap();
+    assert!(first.system.contains("Russian (ru)"), "{}", first.system);
+
+    click_rect(widget(&state, "lang"));
+    let s = app.wait_for("menu open", 5, |s| s["popup"]["menu_open"] == true);
+    let items = &s["popup"]["menu_items"];
+    for code in ["RU", "EN", "PL", "UK", "DE"] {
+        assert!(items[code].is_object(), "menu lacks {code}: {items}");
+    }
+    // the menu lies inside the popup window
+    let win = rect_of(&s["window_rect"]);
+    for code in ["RU", "EN", "PL", "UK", "DE"] {
+        let r = rect_of(&items[code]);
+        assert!(
+            r.x >= win.x && r.y >= win.y && r.x + r.w as i32 <= win.x + win.w as i32 && r.y + r.h as i32 <= win.y + win.h as i32,
+            "{code} {r:?} outside {win:?}"
+        );
+    }
+    sleep(Duration::from_millis(250));
+    shot_named(&app, "step8-lang-menu");
+    click_rect(rect_of(&items["PL"]));
+    let s = app.wait_for("new target answered", 30, |s| {
+        s["target_lang"] == "pl" && s["phase"] == "shown" && s["popup"]["menu_open"] == false
+    });
+    assert_eq!(s["thread"].as_array().unwrap().len(), 1);
+    let reqs = app._mock.requests();
+    assert_eq!(reqs.len(), before + 1, "one new request");
+    let last = reqs.last().unwrap();
+    assert!(last.system.contains("Polish (pl)"), "{}", last.system);
+    assert_eq!(last.contents, 1, "the input is asked again, without a thread");
+    assert_eq!(last.user_text.as_deref(), Some("Language probe sentence, please."));
+    assert_eq!(s["popup"]["shown"], true);
+
+    // an outside click closes an open menu without choosing
+    click_rect(widget(&s, "lang"));
+    app.wait_for("menu open again", 5, |s| s["popup"]["menu_open"] == true);
+    let card = rect_of(&s["popup"]["card_rect"]);
+    click_rect(Rect { x: card.x + card.w as i32 - 40, y: card.y + 20, w: 4, h: 4 });
+    app.wait_for("menu closed", 5, |s| s["popup"]["menu_open"] == false);
+    assert_eq!(app.state()["target_lang"], "pl");
+    assert_eq!(app._mock.requests().len(), before + 1, "closing the menu asks nothing");
+    app.cli("hide");
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn v_copy_puts_the_answer_on_the_clipboard() {
+    preflight();
+    let app = App::start_cfg(None, ALWAYS);
+    let text = "Copy probe sentence, please.";
+    let (_notepad, state) = show_translation(&app, text, "v1");
+    let sentinel = sentinel();
+    app.clipboard.set_text(&sentinel).unwrap();
+    click_rect(widget(&state, "copy"));
+    let want = format!("Перевод: {text}");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if app.clipboard.get_text().unwrap().as_deref() == Some(want.as_str()) {
+            break;
+        }
+        assert!(Instant::now() < until, "clipboard holds {:?}, wanted {want:?}", app.clipboard.get_text());
+        sleep(Duration::from_millis(50));
+    }
+    let s = app.state();
+    assert_eq!(s["popup"]["copied"], true, "the button shows the check mark");
+    // an explicit copy is an ordinary copy: it is in the history, unlike our internal writes
+    sleep(Duration::from_millis(1500));
+    assert!(history().iter().any(|t| t == &want), "the copied answer is missing from the clipboard history");
+    sleep(Duration::from_millis(1200));
+    assert_eq!(app.state()["popup"]["copied"], false, "the check mark goes away");
+    app.cli("hide");
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn w_pin_blocks_auto_hide() {
+    preflight();
+    let app = App::start_cfg(None, "bars_always_visible = true\nauto_hide_s = 2");
+    // unpinned: hidden about 2 s after the answer
+    let (notepad, state) = show_translation(&app, "Pin probe one, please.", "w1");
+    assert_eq!(state["popup"]["pinned"], false);
+    app.wait_for("unpinned popup hides", 8, |s| s["popup_visible"] == false);
+    drop(notepad);
+
+    // pinned: still there after 4 s
+    let (notepad, state) = show_translation(&app, "Pin probe two, please.", "w2");
+    click_rect(widget(&state, "pin"));
+    let s = app.wait_for("pinned", 5, |s| s["popup"]["pinned"] == true && s["pinned"] == true);
+    assert_eq!(s["popup_visible"], true);
+    sleep(Duration::from_secs(4));
+    let s = app.state();
+    assert_eq!(s["popup_visible"], true, "a pinned popup ignores auto_hide_s: {s:#}");
+    assert_eq!(s["phase"], "shown");
+    shot_named(&app, "step8-pinned");
+    // unpin: the countdown starts again
+    click_rect(widget(&s, "pin"));
+    app.wait_for("unpinned", 5, |s| s["popup"]["pinned"] == false);
+    app.wait_for("hides after unpin", 8, |s| s["popup_visible"] == false);
+    drop(notepad);
+
+    // Esc still closes a pinned popup
+    let (_notepad, state) = show_translation(&app, "Pin probe three, please.", "w3");
+    click_rect(widget(&state, "pin"));
+    app.wait_for("pinned again", 5, |s| s["popup"]["pinned"] == true);
+    esc_tap();
+    app.wait_for("Esc closes it", 5, |s| s["popup_visible"] == false);
+}
+
+#[test]
+#[ignore = "needs the real desktop"]
+fn x_pipe_commands() {
+    preflight();
+    let app = App::start_cfg(None, "bars_always_visible = true\nauto_hide_s = 3");
+    let text = "Pipe probe sentence, please.";
+    let (_notepad, _state) = show_translation(&app, text, "x1");
+    assert_eq!(app.cli("pin on")["ok"], true);
+    let s = app.wait_for("pinned by command", 5, |s| s["popup"]["pinned"] == true);
+    assert_eq!(s["pinned"], true);
+    assert_eq!(app.cli("pin off")["ok"], true);
+    assert_eq!(app.cli("pin maybe")["ok"], false);
+
+    let sentinel = sentinel();
+    app.clipboard.set_text(&sentinel).unwrap();
+    assert_eq!(app.cli("copy")["ok"], true);
+    assert_eq!(app.clipboard.get_text().unwrap().as_deref(), Some(format!("Перевод: {text}").as_str()));
+
+    assert_eq!(app.cli("followup what about this one")["ok"], true);
+    let s = app.wait_for("follow-up by command", 30, |s| s["thread"].as_array().is_some_and(|t| t.len() == 2 && t[1]["done"] == true));
+    assert_eq!(s["thread"][1]["question"], "what about this one");
+    assert_eq!(app.cli("followup")["ok"], false, "an empty question is refused");
+
+    assert_eq!(app.cli("lang de")["ok"], true);
+    let s = app.wait_for("language by command", 30, |s| s["target_lang"] == "de" && s["phase"] == "shown" && s["thread"].as_array().is_some_and(|t| t.len() == 1));
+    assert_eq!(s["popup"]["shown"], true);
+    assert!(app._mock.requests().last().unwrap().system.contains("German (de)"));
+    app.cli("hide");
+    assert_eq!(app.cli("followup anything")["ok"], false, "no answer, nothing to ask about");
+}

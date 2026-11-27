@@ -1831,6 +1831,8 @@ fn u_language_menu_switch() {
     assert_eq!(s["popup"]["shown"], true);
 
     // an outside click closes an open menu without choosing
+    sleep(Duration::from_millis(300));
+    let s = app.state();
     click_rect(widget(&s, "lang"));
     app.wait_for("menu open again", 5, |s| s["popup"]["menu_open"] == true);
     let card = rect_of(&s["popup"]["card_rect"]);

@@ -35,13 +35,18 @@ use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, GetForegroundWindow,
     GetClientRect, GetMessageW, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, PostQuitMessage,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, IsIconic, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, IsIconic, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW, GetWindowRect,
     RegisterClassExW, SW_RESTORE, SW_SHOWNOACTIVATE, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
     WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, w};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nirukta");
+
+/// The binary under test; `NIRUKTA_BIN` points the run at another build (e.g. the release exe).
+fn bin() -> std::ffi::OsString {
+    std::env::var_os("NIRUKTA_BIN").unwrap_or_else(|| BIN.into())
+}
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 const KEY_7: u16 = 0x37;
 const KEY_8: u16 = 0x38;
@@ -413,7 +418,7 @@ impl App {
         let endpoint = endpoint.map_or_else(|| mock.url(), String::from);
         std::fs::write(&config, render_config(DEFAULT_KEYS, popup_toml, &endpoint, &keys, "")).unwrap();
         let instance = format!("e2e{}", std::process::id());
-        let child = Command::new(BIN)
+        let child = Command::new(bin())
             .arg("--config")
             .arg(&config)
             .env("NIRUKTA_INSTANCE", &instance)
@@ -459,7 +464,7 @@ impl App {
     }
 
     fn cli_once(&self, cmd: &str) -> Option<Value> {
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .arg("--config")
             .arg(&self.config)
             .args(cmd.split(' '))
@@ -2062,4 +2067,190 @@ fn z_side_group_reveal() {
     park_cursor();
     app.wait_for("side group hidden", 3, |s| s["popup"]["visible_groups"].as_array().is_some_and(|g| g.is_empty()));
     app.cli("hide");
+}
+
+// ---------------------------------------------------------------- live Gemini run
+
+/// Runs each mode once against the real Gemini endpoint with the default model chain.
+/// Needs `NIRUKTA_LIVE_KEYS` (path of the keys JSON file); without it the test does nothing.
+/// `NIRUKTA_LIVE_OUT` is the JSON file that receives the per-call record, `NIRUKTA_LIVE_SHOTS`
+/// the directory for the `live-<mode>.png` screenshots.
+#[test]
+#[ignore = "needs the real desktop and real Gemini keys"]
+fn zz_live_gemini() {
+    let Some(keys) = std::env::var_os("NIRUKTA_LIVE_KEYS") else {
+        println!("NIRUKTA_LIVE_KEYS is not set: live run skipped");
+        return;
+    };
+    let out_path = PathBuf::from(std::env::var_os("NIRUKTA_LIVE_OUT").unwrap_or_else(|| "live-results.json".into()));
+    let shots = PathBuf::from(std::env::var_os("NIRUKTA_LIVE_SHOTS").unwrap_or_else(|| ".".into()));
+    let _ = std::fs::create_dir_all(&shots);
+    preflight();
+
+    let app = App::start(None);
+    let live = format!(
+        "[hotkeys]\ntranslate = \"{}\"\nregion = \"{}\"\nproofread = \"{}\"\n\n[engine]\nkeys_file = '{}'\n\n[log]\nlevel = \"debug\"\n",
+        DEFAULT_KEYS[0],
+        DEFAULT_KEYS[1],
+        DEFAULT_KEYS[2],
+        PathBuf::from(&keys).display()
+    );
+    let generation = app.generation();
+    std::fs::write(&app.config, live).unwrap();
+    let state = app.wait_applied(generation);
+    assert!(state["engine"]["keys"].as_u64().unwrap_or(0) > 0, "no keys loaded: {}", state["engine"]);
+
+    let mut records: Vec<Value> = vec![];
+    let mut log_seen = 0usize;
+    let usage = |s: &Value| -> std::collections::BTreeMap<String, u64> {
+        s["engine"]["models"]
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v["requests"].as_u64().unwrap_or(0))).collect())
+            .unwrap_or_default()
+    };
+
+    // Follows one call from the outside; `want_turns` > 1 waits for a follow-up turn.
+    let mut follow = |app: &App, label: &str, shot: &str, t0: Instant, records: &mut Vec<Value>, want_turns: usize, base: &Value| {
+        let before = usage(base);
+        let (mut visible, mut first, mut done) = (None, None, None);
+        let until = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < until {
+            let s = app.try_cli("state").unwrap_or(Value::Null);
+            let at = t0.elapsed().as_millis() as u64;
+            if visible.is_none() && s["popup_visible"] == true {
+                visible = Some(at);
+            }
+            let has_text = s["sections"].as_array().is_some_and(|a| a.iter().any(|x| x["markdown"].as_str().is_some_and(|m| !m.trim().is_empty())));
+            if first.is_none() && has_text {
+                first = Some(at);
+            }
+            let finished = if want_turns > 1 {
+                s["thread"].as_array().is_some_and(|t| t.len() == want_turns && t[want_turns - 1]["done"] == true)
+            } else {
+                s["phase"] == "shown"
+            };
+            if finished || s["phase"] == "error" {
+                done = Some(at);
+                break;
+            }
+            sleep(Duration::from_millis(25));
+        }
+        sleep(Duration::from_millis(500));
+        let s = app.state();
+        shot_to_dir(app, &shots, shot);
+        let after = usage(&s);
+        let used: Vec<String> = after
+            .iter()
+            .filter(|(m, n)| **n > before.get(*m).copied().unwrap_or(0))
+            .map(|(m, n)| format!("{m} +{}", n - before.get(m).copied().unwrap_or(0)))
+            .collect();
+        let log = app.log_text();
+        let lines: Vec<&str> = log.lines().collect();
+        let notes: Vec<String> = lines
+            .iter()
+            .skip(log_seen)
+            .filter(|l| l.contains("attempt failed") || l.contains("stream cut") || l.contains("run failed"))
+            .map(|l| l.to_string())
+            .collect();
+        log_seen = lines.len();
+        let sections: Vec<Value> = s["sections"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|x| json!({"name": x["name"], "text": x["markdown"].as_str().unwrap_or("").chars().take(300).collect::<String>()}))
+            .collect();
+        let rec = json!({
+            "call": label, "models_used": used, "popup_visible_ms": visible, "first_text_ms": first, "total_ms": done,
+            "app_selection_ms": s["selection_ms"], "app_first_delta_ms": s["first_delta_ms"], "app_shown_ms": s["shown_ms"],
+            "phase": s["phase"], "error": s["last_error"], "error_detail": s["error_detail"], "sections": sections,
+            "thread": s["thread"], "notes": notes, "last_text": s["last_text"],
+        });
+        println!("[live] {rec:#}");
+        records.push(rec);
+        std::fs::write(&out_path, serde_json::to_string_pretty(&records).unwrap()).unwrap();
+        s
+    };
+
+    // 1. translate a phrase in Notepad
+    let phrase = "It is raining cats and dogs, so we will have to put off the picnic until further notice.";
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_live_{}.txt", nonce()), phrase);
+    notepad.select_all();
+    park_cursor();
+    let base = app.state();
+    let t0 = press_hotkey(KEY_7);
+    follow(&app, "translate (Notepad phrase)", "live-translate", t0, &mut records, 1, &base);
+
+    // 2. follow-up question on that answer
+    let base = app.state();
+    let t0 = Instant::now();
+    let reply = app.cli("followup is the phrase put off formal or casual, and what else could replace it");
+    println!("[live] followup reply {reply}");
+    follow(&app, "follow-up", "live-followup", t0, &mut records, 2, &base);
+    app.cli("hide");
+    app.wait_for("hidden", 5, |s| s["popup_visible"] == false);
+    drop(notepad);
+    sleep(Duration::from_secs(12));
+
+    // 3. lookup of one word in Edge
+    let edge = Edge::open("ephemeral");
+    park_cursor();
+    let base = app.state();
+    let t0 = press_hotkey(KEY_7);
+    follow(&app, "lookup (Edge word)", "live-lookup", t0, &mut records, 1, &base);
+    app.cli("hide");
+    app.wait_for("hidden", 5, |s| s["popup_visible"] == false);
+    drop(edge);
+    sleep(Duration::from_secs(12));
+
+    // 4. proofread with planted errors, then Replace
+    let planted = "Ths is a tset sentense with sevral mistkaes, and i dont no why it happen.";
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_live_p_{}.txt", nonce()), planted);
+    notepad.select_all();
+    park_cursor();
+    let base = app.state();
+    let t0 = press_hotkey(KEY_9);
+    follow(&app, "proofread (planted errors)", "live-proofread", t0, &mut records, 1, &base);
+    let t1 = Instant::now();
+    let reply = app.cli("replace");
+    sleep(Duration::from_millis(500));
+    let rec = json!({"call": "replace", "reply": reply, "replace_ms": t1.elapsed().as_millis() as u64, "notepad_before": planted, "notepad_after": notepad.text()});
+    println!("[live] {rec:#}");
+    records.push(rec);
+    std::fs::write(&out_path, serde_json::to_string_pretty(&records).unwrap()).unwrap();
+    drop(notepad);
+    sleep(Duration::from_secs(12));
+
+    // 5. region over a window with readable English text
+    let text = "The committee met on Tuesday to discuss the new transport plan.\r\nSeveral members argued that the proposed bus lanes would reduce traffic,\r\nwhile others feared that shops along the road would lose customers.\r\nA final decision was postponed until the autumn session.\r\n";
+    let notepad = Notepad::open(app.dir.path(), &format!("nirukta_live_r_{}.txt", nonce()), text);
+    let mut wr = RECT::default();
+    // SAFETY: reads the rectangle of our own Notepad window.
+    unsafe {
+        let _ = GetWindowRect(notepad.hwnd, &mut wr);
+    }
+    mouse_to(wr.left + 200, wr.top + 120);
+    sleep(Duration::from_millis(150));
+    let base = app.state();
+    let t0 = press_hotkey(KEY_8);
+    app.wait_for("overlay", 10, |s| s["phase"] == "reading");
+    sleep(Duration::from_millis(300));
+    let (x0, y0) = (wr.left + 10, wr.top + 70);
+    let (x1, y1) = (wr.left + (wr.right - wr.left - 10).min(760), wr.top + 70 + 130);
+    mouse_to(x0, y0);
+    mouse_button(true);
+    for step in 1..=10 {
+        mouse_to(x0 + (x1 - x0) * step / 10, y0 + (y1 - y0) * step / 10);
+    }
+    sleep(Duration::from_millis(50));
+    mouse_button(false);
+    follow(&app, "region (Notepad text)", "live-region", t0, &mut records, 1, &base);
+    app.cli("hide");
+    drop(notepad);
+}
+
+fn shot_to_dir(app: &App, dir: &Path, name: &str) {
+    let path = dir.join(format!("{name}.png"));
+    let reply = app.cli(&format!("shot {}", path.display()));
+    println!("[shot] {} {reply}", path.display());
 }

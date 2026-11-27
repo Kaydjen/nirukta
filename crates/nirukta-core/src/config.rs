@@ -224,28 +224,28 @@ proofread = "Ctrl+Alt+P"   # proofread the selection, with Replace
 
 [popup]
 corner = "bottom-right"    # top-left | top-right | bottom-left | bottom-right
-margin_px = 16
+margin_px = 16             # gap between the popup and the screen edge, px
 max_width = 460            # logical px
-max_height = 520
+max_height = 520           # taller answers scroll
 opacity = 0.68             # 0.1 .. 1.0
-layout = "def"             # def | left | right | allright
-bars_always_visible = false
-reveal_ms = 150
-hide_delay_ms = 250
-anim_ms = 220
-auto_hide_s = 0            # 0 = never
+layout = "def"             # side bars: def | left | right | allright
+bars_always_visible = false   # true = the side bars stay visible instead of appearing on hover
+reveal_ms = 150            # hover time before a bar slides in
+hide_delay_ms = 250        # time after the cursor leaves before a bar slides out
+anim_ms = 220              # bar slide time
+auto_hide_s = 0            # seconds until the popup hides itself; 0 = never
 
 [language]
-target = "ru"
+target = "ru"              # language code of the translation
 choices = ["ru", "en", "pl", "uk", "de"]   # offered by the language menu of the popup
 
 [engine]
-endpoint = "https://generativelanguage.googleapis.com"
-keys_file = ""             # path to a JSON file with a "keys" list; empty = not configured
-models = ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
-thinking_level = "minimal"
-timeout_s = 30
-# prompts_dir = "C:\\path\\to\\prompts"
+endpoint = "https://generativelanguage.googleapis.com"   # Gemini API base URL
+keys_file = ""             # path to a JSON file {"keys": ["..."]}; empty = not configured
+models = ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.1-flash-lite"]   # tried in order on failure or quota
+thinking_level = "minimal" # Gemini thinking level; minimal = fastest
+timeout_s = 30             # seconds to wait for one model before moving on
+# prompts_dir = 'C:\path\to\prompts'   # optional: lookup.md, translate.md, proofread.md, region.md override the built-in prompts
 
 [log]
 level = "info"             # off | error | warn | info | debug | trace

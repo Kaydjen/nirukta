@@ -145,23 +145,79 @@ impl ScreenSnapshot for WinSnapshot {
         (self.rect.w, self.rect.h)
     }
 
-    /// `rect` is relative to the snapshot. RGBA, opaque; the encoder is
+    /// `rect` is relative to the snapshot. RGB; a region whose longest side is over
+    /// `MAX_SIDE` is shrunk to fit, and shrunk again while the PNG stays over `MAX_PNG_BYTES`
+    /// (the services refuse big images and charge for their size). The encoder is
     /// deterministic, so equal pixels give equal bytes.
     fn crop_png(&self, rect: Rect) -> PlatformResult<Vec<u8>> {
-        let mut px = self.crop_bgra(rect)?;
-        for p in px.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
+        let bgra = self.crop_bgra(rect)?;
+        let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
+        for p in bgra.as_chunks::<4>().0 {
+            rgb.extend([p[2], p[1], p[0]]);
         }
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, rect.w, rect.h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut writer = enc.write_header().map_err(err)?;
-        writer.write_image_data(&px).map_err(err)?;
-        writer.finish().map_err(err)?;
-        Ok(out)
+        let (mut w, mut h) = (rect.w, rect.h);
+        let longest = w.max(h);
+        if longest > MAX_SIDE {
+            let (nw, nh) = (scaled(w, MAX_SIDE, longest), scaled(h, MAX_SIDE, longest));
+            rgb = box_downscale(&rgb, (w, h), (nw, nh));
+            (w, h) = (nw, nh);
+        }
+        loop {
+            let png = encode_rgb(&rgb, w, h)?;
+            if png.len() <= MAX_PNG_BYTES || w.max(h) <= MIN_SIDE {
+                return Ok(png);
+            }
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            rgb = box_downscale(&rgb, (w, h), (nw, nh));
+            (w, h) = (nw, nh);
+        }
     }
+}
+
+/// Longest side of a region image sent to the engine, px.
+const MAX_SIDE: u32 = 2000;
+/// An encoded region image is halved until it is not bigger than this.
+const MAX_PNG_BYTES: usize = 3_000_000;
+/// Halving stops here, whatever the size.
+const MIN_SIDE: u32 = 64;
+
+fn scaled(side: u32, to: u32, from: u32) -> u32 {
+    ((u64::from(side) * u64::from(to) / u64::from(from)) as u32).max(1)
+}
+
+fn encode_rgb(rgb: &[u8], w: u32, h: u32) -> PlatformResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut writer = enc.write_header().map_err(err)?;
+    writer.write_image_data(rgb).map_err(err)?;
+    writer.finish().map_err(err)?;
+    Ok(out)
+}
+
+/// Area average of RGB pixels: every new pixel is the mean of the source block it covers.
+fn box_downscale(rgb: &[u8], (w, h): (u32, u32), (nw, nh): (u32, u32)) -> Vec<u8> {
+    let (w, h, nw, nh) = (w as usize, h as usize, nw as usize, nh as usize);
+    let mut out = Vec::with_capacity(nw * nh * 3);
+    for y in 0..nh {
+        let (y0, y1) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
+        for x in 0..nw {
+            let (x0, x1) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
+            let mut sum = [0u32; 3];
+            for sy in y0..y1 {
+                for px in rgb[(sy * w + x0) * 3..(sy * w + x1) * 3].as_chunks::<3>().0 {
+                    for c in 0..3 {
+                        sum[c] += u32::from(px[c]);
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            out.extend(sum.map(|v| ((v + n / 2) / n) as u8));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -197,6 +253,45 @@ mod tests {
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (3, 2));
-        assert_eq!(&buf[..4], &[200, 1, 1, 255]);
+        assert_eq!(&buf[..3], &[200, 1, 1]);
+    }
+
+    fn noisy(w: u32, h: u32) -> WinSnapshot {
+        let mut state = 0x9E37_79B9u32;
+        let bgra = (0..w as usize * h as usize * 4)
+            .map(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if i % 4 == 3 { 255 } else { (state >> 24) as u8 }
+            })
+            .collect();
+        WinSnapshot::from_bgra((0, 0), w, h, bgra).unwrap()
+    }
+
+    fn png_size(data: &[u8]) -> (u32, u32) {
+        let info = png::Decoder::new(std::io::Cursor::new(data)).read_info().unwrap();
+        let i = info.info();
+        (i.width, i.height)
+    }
+
+    #[test]
+    fn a_big_noisy_region_is_shrunk_under_the_limits() {
+        let s = noisy(3840, 2160);
+        let data = s.crop_png(Rect { x: 0, y: 0, w: 3840, h: 2160 }).unwrap();
+        let (w, h) = png_size(&data);
+        assert!(w.max(h) <= 2000 && w >= 1000 && h >= 500, "{w}x{h}");
+        assert!(data.len() < 3_000_000, "{} bytes", data.len());
+    }
+
+    #[test]
+    fn a_small_region_keeps_its_size() {
+        let s = noisy(600, 400);
+        let data = s.crop_png(Rect { x: 100, y: 100, w: 400, h: 200 }).unwrap();
+        assert_eq!(png_size(&data), (400, 200));
+    }
+
+    #[test]
+    fn box_filter_averages_blocks() {
+        let rgb = [0, 0, 0, 100, 100, 100, 200, 200, 200, 100, 100, 100];
+        assert_eq!(box_downscale(&rgb, (2, 2), (1, 1)), vec![100, 100, 100]);
     }
 }

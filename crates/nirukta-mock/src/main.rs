@@ -1,4 +1,4 @@
-//! `nirukta-mock [--port N] [--script FILE]`: runs the fake Gemini endpoint.
+//! `nirukta-mock [--port N] [--script FILE]`: runs the fake Gemini and OpenAI-compatible endpoint.
 //! Also reads `NIRUKTA_MOCK_PORT` and `NIRUKTA_MOCK_SCRIPT`. The first stdout
 //! line is the bound address (`127.0.0.1:PORT`).
 

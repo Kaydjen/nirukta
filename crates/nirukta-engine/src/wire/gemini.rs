@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use super::{Chunk, Failure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nirukta_core::{Input, Request};
@@ -48,16 +49,6 @@ pub fn build_body(system: &str, contents: &Value, level: &str) -> Vec<u8> {
     serde_json::to_vec(&body).unwrap_or_default()
 }
 
-/// What one SSE `data:` payload carried.
-#[derive(Debug, Default, PartialEq)]
-pub struct Chunk {
-    /// Answer text parts (thought parts are skipped).
-    pub text: String,
-    pub finished: bool,
-    /// An error object inside the stream: HTTP-like code and the raw payload.
-    pub error: Option<(u16, String)>,
-}
-
 pub fn parse_chunk(payload: &str) -> Option<Chunk> {
     let v: Value = serde_json::from_str(payload).ok()?;
     let mut chunk = Chunk::default();
@@ -80,22 +71,6 @@ pub fn parse_chunk(payload: &str) -> Option<Chunk> {
         chunk.finished |= cand["finishReason"].is_string();
     }
     Some(chunk)
-}
-
-/// Why a request failed, as far as the retry policy cares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Failure {
-    /// Daily quota of this (model, key) is spent.
-    QuotaDay,
-    /// Per-minute limit; wait this long (uncapped) before trying elsewhere.
-    QuotaMinute(Duration),
-    /// 5xx, timeout, empty answer: try the next model.
-    Unavailable,
-    NotFound,
-    InvalidKey,
-    Network,
-    /// A request the service rejects for good (400).
-    Fatal,
 }
 
 pub fn classify_error(status: u16, body: &str) -> Failure {

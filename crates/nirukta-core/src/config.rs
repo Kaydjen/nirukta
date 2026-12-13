@@ -81,6 +81,12 @@ pub struct EngineConfig {
     pub timeout_s: u32,
     /// Directory with prompt files overriding the built-in prompts.
     pub prompts_dir: Option<PathBuf>,
+    /// Wire format of the endpoint: `gemini` or `openai` (OpenAI-compatible, e.g. Groq).
+    pub api: String,
+    /// `reasoning_effort` sent to models that take it (OpenAI-compatible API); empty = not sent.
+    pub reasoning_effort: String,
+    /// Models for region (image) requests; empty = use `models`.
+    pub vision_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +146,9 @@ impl Default for EngineConfig {
             thinking_level: "minimal".into(),
             timeout_s: 30,
             prompts_dir: None,
+            api: "gemini".into(),
+            reasoning_effort: String::new(),
+            vision_models: Vec::new(),
         }
     }
 }

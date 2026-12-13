@@ -1,4 +1,4 @@
-//! The Gemini engine: key rotation, model chain, retry policy, streaming.
+//! The engine: key rotation, model chain, retry policy, streaming.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -8,18 +8,21 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use reqwest::header::HeaderMap;
 use nirukta_core::config::EngineConfig;
 use nirukta_core::platform::{CancelToken, TranslationEngine};
-use nirukta_core::{AnswerEvent, ErrorKind, Request};
+use nirukta_core::{AnswerEvent, ErrorKind, Input, Request};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::prompts::{PromptKind, Prompts};
 use crate::sections::SectionParser;
 use crate::usage::{Usage, UsageStore, now_secs};
-use crate::wire::{self, Failure};
+use crate::wire::{Api, Failure};
 
 const DEFAULT_BACKOFF_CAP: Duration = Duration::from_secs(2);
+/// OpenAI-compatible APIs wait only when every model is minute-limited; Groq asks for ~10 s.
+const OPENAI_BACKOFF_CAP: Duration = Duration::from_secs(15);
 /// Per-minute 429s tolerated on one model within a request before moving on.
 const MAX_MINUTE_HITS: u32 = 3;
 
@@ -69,8 +72,12 @@ struct State {
 pub struct Engine {
     client: reqwest::Client,
     endpoint: String,
+    api: Api,
     models: Vec<String>,
-    thinking: String,
+    /// Models for region (image) requests; empty = `models`.
+    vision_models: Vec<String>,
+    /// Thinking level (Gemini) or reasoning effort (OpenAI-compatible).
+    level: String,
     timeout: Duration,
     backoff_cap: Duration,
     prompts: Prompts,
@@ -129,13 +136,20 @@ impl Engine {
             .map(|secret| ApiKey { id: key_id(&secret), secret })
             .collect();
         let timeout = Duration::from_secs(u64::from(cfg.timeout_s.max(1)));
+        let api = Api::from_name(&cfg.api);
+        let level = match api {
+            Api::Gemini => cfg.thinking_level.clone(),
+            Api::OpenAi => cfg.reasoning_effort.clone(),
+        };
         Ok(Self {
             client: reqwest::Client::builder().connect_timeout(timeout).build()?,
             endpoint: cfg.endpoint.trim_end_matches('/').to_string(),
+            api,
             models: cfg.models.clone(),
-            thinking: cfg.thinking_level.clone(),
+            vision_models: cfg.vision_models.clone(),
+            level,
             timeout,
-            backoff_cap: DEFAULT_BACKOFF_CAP,
+            backoff_cap: if api == Api::OpenAi { OPENAI_BACKOFF_CAP } else { DEFAULT_BACKOFF_CAP },
             prompts: Prompts::new(cfg.prompts_dir.clone()),
             keys,
             state: Mutex::new(State {
@@ -147,7 +161,7 @@ impl Engine {
         })
     }
 
-    /// Caps the wait after a per-minute 429 (default 2 s).
+    /// Caps the wait after a per-minute 429 (default 2 s for Gemini, 15 s for OpenAI-compatible).
     pub fn with_backoff_cap(mut self, cap: Duration) -> Self {
         self.backoff_cap = cap;
         self
@@ -185,73 +199,102 @@ impl Engine {
         Some(idx)
     }
 
-    async fn run_chain(&self, system: &str, contents: &Value, out: &mut Output<'_>, cancel: &CancelToken) -> Chain {
+    async fn run_chain(
+        &self,
+        system: &str,
+        contents: &Value,
+        image: bool,
+        out: &mut Output<'_>,
+        cancel: &CancelToken,
+    ) -> Chain {
+        let models = if image && !self.vision_models.is_empty() { &self.vision_models } else { &self.models };
         let mut saw_other = false;
-        for model in &self.models {
-            let mut tried = HashSet::new();
-            let (mut minute_hits, mut cut_retried) = (0, false);
-            'keys: loop {
-                if cancel.is_cancelled() {
-                    return Chain::Cancelled;
-                }
-                let Some(idx) = self.pick(model, &tried) else { break };
-                tried.insert(idx);
-                let mut net_retried = false;
-                loop {
-                    match self.attempt(model, idx, system, contents, out, cancel).await {
-                        End::Cancelled => return Chain::Cancelled,
-                        End::Complete => return Chain::Done { cut: false },
-                        End::Cut if out.sent => return Chain::Done { cut: true },
-                        End::Cut => {
-                            tracing::warn!(model, key = idx, "stream cut before any output");
-                            out.parser = SectionParser::new();
-                            if cut_retried {
-                                saw_other = true;
-                                break 'keys;
-                            }
-                            cut_retried = true;
-                            continue 'keys;
-                        }
-                        End::Failed(f) => {
-                            tracing::info!(model, key = idx, failure = ?f, "attempt failed");
-                            match f {
-                                Failure::QuotaDay => {
-                                    self.state().usage.mark_exhausted(model, &self.keys[idx].id);
-                                }
-                                Failure::QuotaMinute(wait) => {
-                                    minute_hits += 1;
-                                    if !sleep_unless_cancelled(wait.min(self.backoff_cap), cancel).await {
-                                        return Chain::Cancelled;
-                                    }
-                                    if minute_hits >= MAX_MINUTE_HITS {
-                                        break 'keys;
-                                    }
-                                }
-                                Failure::Unavailable | Failure::NotFound => {
+        let mut waited = false;
+        loop {
+            // Retry delays of the models that hit a per-minute limit in this round (OpenAI-compatible APIs
+            // limit per model, so the chain moves on at once and waits only when every model is limited).
+            let mut limited: Vec<Duration> = Vec::new();
+            for model in models {
+                let mut tried = HashSet::new();
+                let (mut minute_hits, mut cut_retried) = (0, false);
+                'keys: loop {
+                    if cancel.is_cancelled() {
+                        return Chain::Cancelled;
+                    }
+                    let Some(idx) = self.pick(model, &tried) else { break };
+                    tried.insert(idx);
+                    let mut net_retried = false;
+                    loop {
+                        match self.attempt(model, idx, system, contents, out, cancel).await {
+                            End::Cancelled => return Chain::Cancelled,
+                            End::Complete => return Chain::Done { cut: false },
+                            End::Cut if out.sent => return Chain::Done { cut: true },
+                            End::Cut => {
+                                tracing::warn!(model, key = idx, "stream cut before any output");
+                                out.parser = SectionParser::new();
+                                if cut_retried {
                                     saw_other = true;
                                     break 'keys;
                                 }
-                                Failure::InvalidKey => {
-                                    saw_other = true;
-                                    self.state().dropped.insert(idx);
-                                }
-                                Failure::Network if !net_retried => {
-                                    net_retried = true;
-                                    if !sleep_unless_cancelled(Duration::from_millis(200), cancel).await {
-                                        return Chain::Cancelled;
-                                    }
-                                    continue;
-                                }
-                                Failure::Network => return Chain::Failed(ErrorKind::Network),
-                                Failure::Fatal => return Chain::Failed(ErrorKind::Other),
+                                cut_retried = true;
+                                continue 'keys;
                             }
-                            continue 'keys;
+                            End::Failed(f) => {
+                                tracing::info!(model, key = idx, failure = ?f, "attempt failed");
+                                match f {
+                                    Failure::QuotaDay => {
+                                        self.state().usage.mark_exhausted(model, &self.keys[idx].id);
+                                    }
+                                    Failure::QuotaMinute(wait) if self.api == Api::OpenAi => {
+                                        limited.push(wait);
+                                        break 'keys;
+                                    }
+                                    Failure::QuotaMinute(wait) => {
+                                        minute_hits += 1;
+                                        if !sleep_unless_cancelled(wait.min(self.backoff_cap), cancel).await {
+                                            return Chain::Cancelled;
+                                        }
+                                        if minute_hits >= MAX_MINUTE_HITS {
+                                            break 'keys;
+                                        }
+                                    }
+                                    Failure::Unavailable | Failure::NotFound => {
+                                        saw_other = true;
+                                        break 'keys;
+                                    }
+                                    Failure::InvalidKey => {
+                                        saw_other = true;
+                                        self.state().dropped.insert(idx);
+                                    }
+                                    Failure::Network if !net_retried => {
+                                        net_retried = true;
+                                        if !sleep_unless_cancelled(Duration::from_millis(200), cancel).await {
+                                            return Chain::Cancelled;
+                                        }
+                                        continue;
+                                    }
+                                    Failure::Network => return Chain::Failed(ErrorKind::Network),
+                                    Failure::TooLarge => {
+                                        return Chain::Failed(if image { ErrorKind::UnreadableRegion } else { ErrorKind::Other });
+                                    }
+                                    Failure::Fatal => return Chain::Failed(ErrorKind::Other),
+                                }
+                                continue 'keys;
+                            }
                         }
                     }
                 }
             }
+            if !waited && !models.is_empty() && limited.len() == models.len() {
+                waited = true;
+                let wait = limited.iter().min().copied().unwrap_or_default().min(self.backoff_cap);
+                if !sleep_unless_cancelled(wait, cancel).await {
+                    return Chain::Cancelled;
+                }
+                continue;
+            }
+            return Chain::Failed(if saw_other { ErrorKind::Other } else { ErrorKind::QuotaAllKeys });
         }
-        Chain::Failed(if saw_other { ErrorKind::Other } else { ErrorKind::QuotaAllKeys })
     }
 
     async fn attempt(
@@ -264,13 +307,14 @@ impl Engine {
         cancel: &CancelToken,
     ) -> End {
         let key = &self.keys[idx];
-        let url = format!("{}/v1beta/models/{model}:streamGenerateContent?alt=sse", self.endpoint);
-        let body = wire::build_body(system, contents, wire::thinking_level(model, &self.thinking));
+        let url = self.api.url(&self.endpoint, model);
+        let (auth_name, auth_value) = self.api.auth_header(&key.secret);
+        let body = self.api.build_body(system, contents, model, &self.level);
         tracing::debug!(model, key = idx, "request");
         let send = self
             .client
             .post(url)
-            .header("x-goog-api-key", &key.secret)
+            .header(auth_name, auth_value)
             .header("content-type", "application/json")
             .body(body)
             .send();
@@ -287,8 +331,9 @@ impl Engine {
         };
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let text = tokio::time::timeout(self.timeout, resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
-            return End::Failed(wire::classify_error(status.as_u16(), &text));
+            return End::Failed(self.api.classify_error(status.as_u16(), &headers, &text));
         }
         self.state().usage.record_request(model);
 
@@ -313,9 +358,9 @@ impl Engine {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line);
                 let Some(payload) = line.trim().strip_prefix("data:") else { continue };
-                let Some(chunk) = wire::parse_chunk(payload.trim()) else { continue };
+                let Some(chunk) = self.api.parse_chunk(payload.trim()) else { continue };
                 if let Some((code, raw)) = chunk.error {
-                    return if got_text { End::Cut } else { End::Failed(wire::classify_error(code, &raw)) };
+                    return if got_text { End::Cut } else { End::Failed(self.api.classify_error(code, &HeaderMap::new(), &raw)) };
                 }
                 if !chunk.text.is_empty() {
                     got_text = true;
@@ -357,13 +402,13 @@ impl TranslationEngine for Engine {
         self.cut.store(false, Ordering::Release);
         let kind = PromptKind::of(&request);
         let system = self.prompts.system(kind, &request.target_lang, !request.thread.is_empty());
-        let contents = wire::build_contents(&request);
+        let contents = self.api.build_messages(&request);
         let mut out = Output { sink: &sink, parser: SectionParser::new(), sent: false };
         if self.keys.is_empty() {
             let _ = sink.send(AnswerEvent::Error(ErrorKind::Other));
             return;
         }
-        match self.run_chain(&system, &contents, &mut out, &cancel).await {
+        match self.run_chain(&system, &contents, matches!(request.input, Input::Png(_)), &mut out, &cancel).await {
             Chain::Cancelled => {}
             Chain::Done { cut } => {
                 self.cut.store(cut, Ordering::Release);

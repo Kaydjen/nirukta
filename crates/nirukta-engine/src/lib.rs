@@ -1,4 +1,4 @@
-//! Streaming translation engine (Gemini today): REST client with SSE parsing, key rotation over a
+//! Streaming translation engine (Gemini or OpenAI-compatible APIs): REST client with SSE parsing, key rotation over a
 //! model chain, persisted daily usage, prompt files and the tagged-markdown
 //! section parser.
 

@@ -1,5 +1,9 @@
-//! A fake Gemini endpoint for tests: canned streamed answers per mode, scripted
+//! A fake Gemini / OpenAI-compatible (Groq) endpoint for tests: canned streamed answers per mode, scripted
 //! failures, and a log of every request.
+//!
+//! The Gemini route is `POST /v1beta/models/{model}:streamGenerateContent`, the
+//! OpenAI-compatible one `POST /openai/v1/chat/completions` (endpoint
+//! `{url}/openai/v1`).
 //!
 //! Control endpoints: `GET /_requests` (JSON log), `POST /_reset` (clear the log
 //! and the script), `GET`/`PUT /_script` (see [`Script`]).
@@ -96,8 +100,18 @@ pub struct RequestRecord {
     pub image: Option<ImageInfo>,
     pub user_text: Option<String>,
     pub thinking_level: Option<String>,
-    /// Number of `contents` entries (thread turns count two each).
+    /// `reasoning_effort` of an OpenAI-compatible request.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Number of `contents` entries (thread turns count two each); for the
+    /// OpenAI route the number of messages without the system one.
     pub contents: usize,
+    /// `gemini` or `openai`: the route that served the request.
+    #[serde(default)]
+    pub api: String,
+    /// Roles of the conversation entries in order (`user`, `model` / `assistant`).
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// The action that was applied.
     pub action: Action,
 }
@@ -107,6 +121,12 @@ struct Shared {
     script: Script,
     requests: Vec<RequestRecord>,
     seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Api {
+    Gemini,
+    OpenAi,
 }
 
 type Handle = Arc<Mutex<Shared>>;
@@ -129,6 +149,7 @@ impl MockServer {
         let shared: Handle = Arc::default();
         let app = Router::new()
             .route("/v1beta/models/{*rest}", post(generate))
+            .route("/openai/v1/chat/completions", post(chat_completions))
             .route("/_requests", get(requests))
             .route("/_reset", post(reset))
             .route("/_script", get(get_script).put(put_script).post(put_script))
@@ -210,27 +231,102 @@ fn error_body(code: u16, status: &str, details: Value) -> Response {
     (code, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
 }
 
-async fn generate(State(h): State<Handle>, Path(rest): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    let model = rest.split(':').next().unwrap_or_default().to_string();
-    let key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let system = v["systemInstruction"]["parts"][0]["text"].as_str().unwrap_or_default();
-    let mode = system
-        .split("nirukta:mode=")
-        .nth(1)
-        .and_then(|s| s.split_whitespace().next())
-        .unwrap_or("unknown")
-        .to_string();
-    let last_parts = v["contents"].as_array().and_then(|c| c.last()).map(|c| c["parts"].clone()).unwrap_or_default();
-    let image = last_parts[0]["inline_data"]["data"].as_str().and_then(describe_image);
-    let user_text = last_parts[0]["text"].as_str().map(String::from);
+/// An error in the OpenAI shape (`{"error": {message, type, code}}`) with extra headers.
+fn openai_error(code: u16, message: &str, kind: &str, err_code: &str, extra: &[(&str, String)]) -> Response {
+    let body = json!({"error": {"message": message, "type": kind, "code": err_code}});
+    let mut resp = (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response();
+    for (k, v) in extra {
+        if let (Ok(k), Ok(v)) = (header::HeaderName::from_bytes(k.as_bytes()), header::HeaderValue::from_str(v)) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+    resp
+}
 
+/// What a route found in a request, before the script is applied.
+struct Parsed {
+    api: Api,
+    model: String,
+    key: String,
+    system: String,
+    image: Option<ImageInfo>,
+    user_text: Option<String>,
+    thinking_level: Option<String>,
+    reasoning_effort: Option<String>,
+    roles: Vec<String>,
+}
+
+fn mode_of(system: &str) -> String {
+    system.split("nirukta:mode=").nth(1).and_then(|s| s.split_whitespace().next()).unwrap_or("unknown").to_string()
+}
+
+async fn generate(State(h): State<Handle>, Path(rest): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let contents = v["contents"].as_array().cloned().unwrap_or_default();
+    let last_parts = contents.last().map(|c| c["parts"].clone()).unwrap_or_default();
+    let parsed = Parsed {
+        api: Api::Gemini,
+        model: rest.split(':').next().unwrap_or_default().to_string(),
+        key: headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string(),
+        system: v["systemInstruction"]["parts"][0]["text"].as_str().unwrap_or_default().to_string(),
+        image: last_parts[0]["inline_data"]["data"].as_str().and_then(describe_image),
+        user_text: last_parts[0]["text"].as_str().map(String::from),
+        thinking_level: v["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str().map(String::from),
+        reasoning_effort: None,
+        roles: contents.iter().map(|c| c["role"].as_str().unwrap_or_default().to_string()).collect(),
+    };
+    respond(&h, parsed)
+}
+
+async fn chat_completions(State(h): State<Handle>, headers: HeaderMap, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let messages = v["messages"].as_array().cloned().unwrap_or_default();
+    let system = messages.iter().find(|m| m["role"] == "system").and_then(|m| m["content"].as_str()).unwrap_or_default();
+    let turns: Vec<&Value> = messages.iter().filter(|m| m["role"] != "system").collect();
+    let content = turns.last().map(|m| m["content"].clone()).unwrap_or_default();
+    let (mut image, mut user_text) = (None, content.as_str().map(String::from));
+    for part in content.as_array().into_iter().flatten() {
+        if let Some(url) = part["image_url"]["url"].as_str() {
+            image = url.split_once("base64,").and_then(|(_, data)| describe_image(data));
+        }
+    }
+    if content.is_array() {
+        user_text = None;
+    }
+    let key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v))
+        .unwrap_or_default()
+        .to_string();
+    let parsed = Parsed {
+        api: Api::OpenAi,
+        model: v["model"].as_str().unwrap_or_default().to_string(),
+        key,
+        system: system.to_string(),
+        image,
+        user_text,
+        thinking_level: None,
+        reasoning_effort: v["reasoning_effort"].as_str().map(String::from),
+        roles: turns.iter().map(|m| m["role"].as_str().unwrap_or_default().to_string()).collect(),
+    };
+    respond(&h, parsed)
+}
+
+/// Applies the script to a parsed request, logs it and builds the reply.
+fn respond(h: &Handle, p: Parsed) -> Response {
+    let mode = mode_of(&p.system);
     let (script, action) = {
-        let mut g = lock(&h);
+        let mut g = lock(h);
         let hit = g.script.rules.iter().position(|r| {
             r.times != Some(0)
-                && r.model.as_ref().is_none_or(|m| *m == model)
-                && r.key.as_ref().is_none_or(|k| k == key)
+                && r.model.as_ref().is_none_or(|m| *m == p.model)
+                && r.key.as_ref().is_none_or(|k| *k == p.key)
                 && r.mode.as_ref().is_none_or(|m| *m == mode)
         });
         let action = hit.map_or(Action::Ok, |i| {
@@ -243,15 +339,22 @@ async fn generate(State(h): State<Handle>, Path(rest): Path<String>, headers: He
         g.seq += 1;
         let record = RequestRecord {
             seq: g.seq,
-            model,
-            key_hash: hex(&Sha256::digest(key.as_bytes())[..4]),
+            model: p.model.clone(),
+            key_hash: hex(&Sha256::digest(p.key.as_bytes())[..4]),
             mode: mode.clone(),
-            system: system.to_string(),
-            has_image: image.is_some(),
-            image,
-            user_text: user_text.clone(),
-            thinking_level: v["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str().map(String::from),
-            contents: v["contents"].as_array().map_or(0, Vec::len),
+            system: p.system.clone(),
+            has_image: p.image.is_some(),
+            image: p.image.clone(),
+            user_text: p.user_text.clone(),
+            thinking_level: p.thinking_level.clone(),
+            reasoning_effort: p.reasoning_effort.clone(),
+            contents: p.roles.len(),
+            api: match p.api {
+                Api::Gemini => "gemini",
+                Api::OpenAi => "openai",
+            }
+            .to_string(),
+            roles: p.roles.clone(),
             action: action.clone(),
         };
         g.requests.push(record);
@@ -259,23 +362,71 @@ async fn generate(State(h): State<Handle>, Path(rest): Path<String>, headers: He
     };
 
     match action {
-        Action::Status { code } => error_body(code, "MOCK", json!([])),
-        Action::RateDay => error_body(
-            429,
-            "RESOURCE_EXHAUSTED",
-            json!([{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
-                    "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]),
-        ),
-        Action::RateMinute { retry_ms } => error_body(
-            429,
-            "RESOURCE_EXHAUSTED",
-            json!([{"@type": "type.googleapis.com/google.rpc.RetryInfo",
-                    "retryDelay": format!("{}s", retry_ms as f64 / 1000.0)}]),
-        ),
+        Action::Status { code } => match p.api {
+            Api::Gemini => error_body(code, "MOCK", json!([])),
+            Api::OpenAi => match code {
+                401 => openai_error(401, "Invalid API Key", "invalid_request_error", "invalid_api_key", &[]),
+                404 => openai_error(
+                    404,
+                    &format!("The model `{}` does not exist or you do not have access to it.", p.model),
+                    "invalid_request_error",
+                    "model_not_found",
+                    &[],
+                ),
+                _ => openai_error(code, "mock error", "mock_error", "mock_error", &[]),
+            },
+        },
+        Action::RateDay => match p.api {
+            Api::Gemini => error_body(
+                429,
+                "RESOURCE_EXHAUSTED",
+                json!([{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]),
+            ),
+            Api::OpenAi => openai_error(
+                429,
+                &format!(
+                    "Rate limit reached for model `{}` in organization `org_test` service tier `on_demand` on requests per day (RPD): Limit 1000, Used 1000, Requested 1. Please try again in 14m23s.",
+                    p.model
+                ),
+                "requests",
+                "rate_limit_exceeded",
+                &[
+                    ("retry-after", "863".into()),
+                    ("x-ratelimit-limit-requests", "1000".into()),
+                    ("x-ratelimit-remaining-requests", "0".into()),
+                ],
+            ),
+        },
+        Action::RateMinute { retry_ms } => match p.api {
+            Api::Gemini => error_body(
+                429,
+                "RESOURCE_EXHAUSTED",
+                json!([{"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": format!("{}s", retry_ms as f64 / 1000.0)}]),
+            ),
+            Api::OpenAi => openai_error(
+                429,
+                &format!(
+                    "Rate limit reached for model `{}` in organization `org_test` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 7000, Requested 2000. Please try again in {}s.",
+                    p.model,
+                    retry_ms as f64 / 1000.0
+                ),
+                "tokens",
+                "rate_limit_exceeded",
+                &[
+                    ("retry-after", retry_ms.div_ceil(1000).to_string()),
+                    ("x-ratelimit-limit-requests", "1000".into()),
+                    ("x-ratelimit-remaining-requests", "998".into()),
+                    ("x-ratelimit-limit-tokens", "8000".into()),
+                    ("x-ratelimit-remaining-tokens", "1000".into()),
+                ],
+            ),
+        },
         Action::Drop => sse_response(vec![Step::Abort]),
         Action::Ok | Action::Slow { .. } | Action::Cut { .. } => {
             let template = script.answers.get(&mode).map_or_else(|| canned(&mode).to_string(), Clone::clone);
-            let mut answer = template.replace("{text}", user_text.as_deref().unwrap_or("(image)"));
+            let mut answer = template.replace("{text}", p.user_text.as_deref().unwrap_or("(image)"));
             let (finish, delay0) = match action {
                 Action::Cut { after_chars } => {
                     answer = answer.chars().take(after_chars).collect();
@@ -284,7 +435,7 @@ async fn generate(State(h): State<Handle>, Path(rest): Path<String>, headers: He
                 Action::Slow { ms } => (true, ms),
                 _ => (true, 0),
             };
-            sse_response(plan(&answer, &script, finish, delay0))
+            sse_response(plan(p.api, &answer, &script, finish, delay0))
         }
     }
 }
@@ -295,7 +446,7 @@ enum Step {
     Abort,
 }
 
-fn plan(answer: &str, script: &Script, finish: bool, first_delay_ms: u64) -> Vec<Step> {
+fn plan(api: Api, answer: &str, script: &Script, finish: bool, first_delay_ms: u64) -> Vec<Step> {
     let mut steps = vec![];
     if first_delay_ms > 0 {
         steps.push(Step::Wait(Duration::from_millis(first_delay_ms)));
@@ -303,22 +454,48 @@ fn plan(answer: &str, script: &Script, finish: bool, first_delay_ms: u64) -> Vec
     let chars: Vec<char> = answer.chars().collect();
     let pieces: Vec<String> = chars.chunks(script.chunk_size.max(1)).map(|c| c.iter().collect()).collect();
     let last = pieces.len().saturating_sub(1);
+    let data = |v: Value| Step::Data(format!("data: {v}\r\n\r\n"));
     for (i, piece) in pieces.iter().enumerate() {
-        let mut parts = vec![];
-        if i == 0 && script.thought {
-            parts.push(json!({"text": "thinking...", "thought": true}));
-        }
-        parts.push(json!({"text": piece}));
-        let mut cand = json!({"content": {"role": "model", "parts": parts}});
-        if finish && i == last {
-            cand["finishReason"] = json!("STOP");
-        }
         if i > 0 && script.chunk_delay_ms > 0 {
             steps.push(Step::Wait(Duration::from_millis(script.chunk_delay_ms)));
         }
-        steps.push(Step::Data(format!("data: {}\r\n\r\n", json!({"candidates": [cand]}))));
+        match api {
+            Api::Gemini => {
+                let mut parts = vec![];
+                if i == 0 && script.thought {
+                    parts.push(json!({"text": "thinking...", "thought": true}));
+                }
+                parts.push(json!({"text": piece}));
+                let mut cand = json!({"content": {"role": "model", "parts": parts}});
+                if finish && i == last {
+                    cand["finishReason"] = json!("STOP");
+                }
+                steps.push(data(json!({"candidates": [cand]})));
+            }
+            Api::OpenAi => {
+                if i == 0 {
+                    steps.push(data(chat_chunk(json!({"role": "assistant", "content": ""}), Value::Null)));
+                    if script.thought {
+                        steps.push(data(chat_chunk(json!({"reasoning": "thinking...", "channel": "analysis"}), Value::Null)));
+                    }
+                }
+                steps.push(data(chat_chunk(json!({"content": piece}), Value::Null)));
+            }
+        }
+    }
+    if api == Api::OpenAi && finish && !pieces.is_empty() {
+        steps.push(data(chat_chunk(json!({}), json!("stop"))));
+        steps.push(Step::Data("data: [DONE]\r\n\r\n".to_string()));
     }
     steps
+}
+
+fn chat_chunk(delta: Value, finish_reason: Value) -> Value {
+    json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish_reason}],
+    })
 }
 
 fn sse_response(steps: Vec<Step>) -> Response {

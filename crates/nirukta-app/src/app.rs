@@ -187,6 +187,7 @@ fn settings_json(i: &nirukta_platform_win::SettingsInfo) -> Value {
         "values": values,
         "target": s.target,
         "models": s.models,
+        "provider": s.provider,
         "thinking": s.thinking,
         "keys_path": s.keys_path,
         "model_error": s.model_error,
@@ -307,7 +308,7 @@ impl Shared {
             }
             Err(e) => tracing::warn!("hotkeys not registered: {e}"),
         }
-        if let Err(e) = self.ensure_engine(&cfg.engine) {
+        if let Err(e) = self.ensure_engine(&cfg.engine_config()) {
             tracing::warn!("engine unavailable: {e}");
         }
     }
@@ -444,7 +445,7 @@ impl Shared {
         if !self.is_current(generation) {
             return;
         }
-        let (target_lang, engine_cfg) = (self.target_lang(), lock(&self.store).current().engine.clone());
+        let (target_lang, engine_cfg) = (self.target_lang(), lock(&self.store).current().engine_config());
         {
             let mut run = lock(&self.run);
             run.input = Some(Input::Text(text.clone()));
@@ -520,7 +521,7 @@ impl Shared {
             let detail = format!("region {}x{} is too small", screen.w, screen.h);
             return self.fail(generation, ErrorKind::UnreadableRegion, Some(detail));
         }
-        let (target_lang, engine_cfg) = (self.target_lang(), lock(&self.store).current().engine.clone());
+        let (target_lang, engine_cfg) = (self.target_lang(), lock(&self.store).current().engine_config());
         {
             let mut run = lock(&self.run);
             run.input = Some(Input::Png(png.clone()));
@@ -647,7 +648,7 @@ impl Shared {
             *current = token.clone();
         }
         services.ui.begin_followup(question);
-        let engine_cfg = lock(&self.store).current().engine.clone();
+        let engine_cfg = lock(&self.store).current().engine_config();
         let request = Request { mode, input: Input::Text(question.to_string()), target_lang: self.target_lang(), thread };
         let me = self.clone();
         rt.spawn(async move {
@@ -693,7 +694,7 @@ impl Shared {
             current.cancel();
             *current = token.clone();
         }
-        let engine_cfg = lock(&self.store).current().engine.clone();
+        let engine_cfg = lock(&self.store).current().engine_config();
         let request = Request { mode, input, target_lang: code, thread: vec![] };
         let me = self.clone();
         rt.spawn(async move {
@@ -965,7 +966,8 @@ impl Shared {
                     .map(|(m, u)| (m.clone(), json!({"requests": u.requests, "exhausted_keys": u.exhausted.len()})))
                     .collect();
                 let chain = slot.cfg.as_ref().map(|c| c.models.clone());
-                json!({"keys": e.key_count(), "day": usage.day, "models": models, "chain": chain})
+                let provider = slot.cfg.as_ref().map(|c| if c.api == "gemini" { "gemini" } else { "groq" });
+                json!({"provider": provider, "keys": e.key_count(), "day": usage.day, "models": models, "chain": chain})
             })
         };
         json!({
@@ -997,6 +999,7 @@ impl Shared {
             "engine_error": lock(&self.engine).error.clone(),
             "config_path": store.path(),
             "config_error": store.last_error(),
+            "provider": cfg.engine.provider,
             "popup_corner": cfg.popup.corner,
             "target_lang": lock(&self.lang_override).clone().unwrap_or_else(|| cfg.language.target.clone()),
             "pinned": run.pinned,

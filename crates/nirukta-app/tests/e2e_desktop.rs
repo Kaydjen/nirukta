@@ -367,15 +367,24 @@ impl Drop for Edge {
 
 const DEFAULT_KEYS: [&str; 3] = ["Ctrl+Alt+Shift+7", "Ctrl+Alt+Shift+8", "Ctrl+Alt+Shift+9"];
 
+/// The provider the mock is configured as: `groq` (default) or `gemini` (env `NIRUKTA_E2E_PROVIDER`).
+fn e2e_provider() -> &'static str {
+    if std::env::var("NIRUKTA_E2E_PROVIDER").is_ok_and(|v| v == "gemini") { "gemini" } else { "groq" }
+}
+
 /// A full config file for the test instance: hotkeys `[translate, region, proofread]`,
-/// extra `[popup]` lines and an optional `models` line of `[engine]`.
+/// extra `[popup]` lines and an optional `models` line of the provider's table.
+/// `endpoint` is the base URL of the mock; Groq uses its OpenAI-compatible route.
 fn render_config(hotkeys: [&str; 3], popup_toml: &str, endpoint: &str, keys: &Path, models_toml: &str) -> String {
     let [translate, region, proofread] = hotkeys;
     let keys = keys.display();
+    let provider = e2e_provider();
+    let endpoint = if provider == "groq" { format!("{endpoint}/openai/v1") } else { endpoint.to_string() };
     format!(
         "[hotkeys]\ntranslate = \"{translate}\"\nregion = \"{region}\"\nproofread = \"{proofread}\"\n\n\
          [popup]\n{popup_toml}\n\n\
-         [engine]\nendpoint = \"{endpoint}\"\nkeys_file = '{keys}'\ntimeout_s = 10\n{models_toml}\n\n\
+         [engine]\nprovider = \"{provider}\"\ntimeout_s = 10\n\n\
+         [{provider}]\nendpoint = \"{endpoint}\"\nkeys_file = '{keys}'\n{models_toml}\n\n\
          [log]\nlevel = \"debug\"\n"
     )
 }
@@ -1556,7 +1565,8 @@ fn r_hot_reload_popup_and_engine() {
         (work.x + work.w as i32 - margin, work.y + work.h as i32 - margin),
         "starts bottom-right"
     );
-    assert_eq!(s["engine"]["chain"].as_array().unwrap().len(), 3);
+    assert_eq!(s["engine"]["chain"].as_array().unwrap().len(), if e2e_provider() == "groq" { 2 } else { 3 });
+    assert_eq!(s["engine"]["provider"], e2e_provider());
     hide_and_wait(&app);
 
     // Corner, size, opacity and the model chain change while the app runs.
@@ -2089,7 +2099,7 @@ fn zz_live_gemini() {
 
     let app = App::start(None);
     let live = format!(
-        "[hotkeys]\ntranslate = \"{}\"\nregion = \"{}\"\nproofread = \"{}\"\n\n[engine]\nkeys_file = '{}'\n\n[log]\nlevel = \"debug\"\n",
+        "[hotkeys]\ntranslate = \"{}\"\nregion = \"{}\"\nproofread = \"{}\"\n\n[engine]\nprovider = \"gemini\"\n\n[gemini]\nkeys_file = '{}'\n\n[log]\nlevel = \"debug\"\n",
         DEFAULT_KEYS[0],
         DEFAULT_KEYS[1],
         DEFAULT_KEYS[2],
@@ -2479,23 +2489,38 @@ fn zb_settings_hotkeys_language_engine() {
     assert_eq!(s["target_lang"], "pl");
 
     let st = page_to(&app, "engine");
+    let chain0 = app.state()["engine"]["chain"].as_array().unwrap().clone();
+    let n = chain0.len();
     click_rect(sw(&st, "models.input"));
     type_text("model-extra");
     key_tap(VK_RETURN);
     wait_config(&app, "the added model", "model-extra");
-    let s = app.wait_for("chain rebuilt", 8, |s| s["engine"]["chain"].as_array().is_some_and(|c| c.len() == 4));
-    assert_eq!(s["engine"]["chain"][3], "model-extra");
+    let s = app.wait_for("chain rebuilt", 8, |s| s["engine"]["chain"].as_array().is_some_and(|c| c.len() == n + 1));
+    assert_eq!(s["engine"]["chain"][n], "model-extra");
     let st = settings_of(&app);
-    click_rect(sw(&st, "model.3.up"));
-    let s = app.wait_for("chain reordered", 8, |s| s["engine"]["chain"][2] == "model-extra");
-    assert_eq!(s["engine"]["chain"][3], "gemini-3.1-flash-lite");
-    click_rect(sw(&settings_of(&app), "model.2.remove"));
-    let s = app.wait_for("chain shortened", 8, |s| s["engine"]["chain"].as_array().is_some_and(|c| c.len() == 3));
-    assert_eq!(s["engine"]["chain"][2], "gemini-3.1-flash-lite");
-    click_rect(sw(&settings_of(&app), "thinking.low"));
-    wait_config(&app, "thinking low", "thinking_level = \"low\"");
+    click_rect(sw(&st, &format!("model.{n}.up")));
+    let s = app.wait_for("chain reordered", 8, |s| s["engine"]["chain"][n - 1] == "model-extra");
+    assert_eq!(s["engine"]["chain"][n], chain0[n - 1]);
+    click_rect(sw(&settings_of(&app), &format!("model.{}.remove", n - 1)));
+    let s = app.wait_for("chain shortened", 8, |s| s["engine"]["chain"].as_array().is_some_and(|c| c.len() == n));
+    assert_eq!(s["engine"]["chain"][n - 1], chain0[n - 1]);
+    if e2e_provider() == "groq" {
+        click_rect(sw(&settings_of(&app), "level.medium"));
+        wait_config(&app, "reasoning medium", "reasoning_effort = \"medium\"");
+    } else {
+        click_rect(sw(&settings_of(&app), "level.low"));
+        wait_config(&app, "thinking low", "thinking_level = \"low\"");
+    }
     drag_slider(&app, "timeout", 100.0);
     wait_config(&app, "timeout", "timeout_s = 100");
+    // The other provider: its own chain, the engine is rebuilt.
+    let other = if e2e_provider() == "groq" { "gemini" } else { "groq" };
+    click_rect(sw(&settings_of(&app), &format!("provider.{other}")));
+    wait_config(&app, "provider switched", &format!("provider = \"{other}\""));
+    let s = app.wait_for("engine switched", 8, |s| s["provider"] == other);
+    assert_eq!(s["provider"], other);
+    click_rect(sw(&settings_of(&app), &format!("provider.{}", e2e_provider())));
+    app.wait_for("engine switched back", 8, |s| s["provider"] == e2e_provider());
     shot_settings(&app, "step16-settings-engine");
 
     // Closing and reopening shows the saved values.

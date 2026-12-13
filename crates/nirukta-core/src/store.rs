@@ -162,12 +162,16 @@ auto_hide_s = 12
 [language]
 target = "pl"
 [engine]
+provider = "gemini"
+timeout_s = 5
+prompts_dir = "p"
+[gemini]
 endpoint = "http://localhost:1"
 keys_file = "k.json"
 models = ["m1"]
 thinking_level = "low"
-timeout_s = 5
-prompts_dir = "p"
+[groq]
+models = ["g1"]
 [log]
 level = "debug"
 "#;
@@ -185,7 +189,9 @@ level = "debug"
         assert_eq!(cfg.popup.layout, LayoutPreset::Allright);
         assert_eq!(cfg.popup.auto_hide_s, 12);
         assert_eq!(cfg.language.target, "pl");
-        assert_eq!(cfg.engine.models, ["m1"]);
+        assert_eq!(cfg.gemini.models, ["m1"]);
+        assert_eq!(cfg.engine_config().models, ["m1"]);
+        assert_eq!(cfg.groq.models, ["g1"]);
         assert_eq!(cfg.hotkeys().unwrap().region.to_string(), "Alt+Q");
     }
 
@@ -213,7 +219,8 @@ level = "debug"
         assert_eq!(cfg.popup.opacity, 0.68);
         assert_eq!(cfg.language.target, "de");
         assert_eq!(cfg.hotkeys.translate, "Ctrl+Alt+T");
-        assert_eq!(cfg.engine.models.len(), 3);
+        assert_eq!(cfg.groq.models.len(), 2);
+        assert_eq!(cfg.engine.provider, "groq");
     }
 
     #[test]

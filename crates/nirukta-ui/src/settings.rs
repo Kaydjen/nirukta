@@ -24,7 +24,9 @@ pub const DEBOUNCE: Duration = Duration::from_millis(300);
 
 const CORNERS: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
 const LAYOUTS: [LayoutPreset; 4] = [LayoutPreset::Def, LayoutPreset::Left, LayoutPreset::Right, LayoutPreset::Allright];
-const THINKING: [&str; 4] = ["minimal", "low", "medium", "high"];
+const GEMINI_LEVELS: [&str; 4] = ["minimal", "low", "medium", "high"];
+const GROQ_LEVELS: [&str; 3] = ["low", "medium", "high"];
+const PROVIDERS: [&str; 2] = ["groq", "gemini"];
 const PAGE_IDS: [Page; 5] = Page::ALL;
 const LABELS: [&str; 9] = [
     "Opacity",
@@ -58,6 +60,7 @@ enum Ev {
     ModelMove(usize, i32),
     ModelRemove(usize),
     ModelAdd(String),
+    Provider(usize),
     Thinking(usize),
     Keys(String),
     Browse,
@@ -78,6 +81,8 @@ pub struct Snapshot {
     pub values: Vec<(&'static str, f32)>,
     pub target: String,
     pub models: Vec<String>,
+    pub provider: String,
+    /// Thinking level (Gemini) or reasoning effort (Groq).
     pub thinking: String,
     pub keys_path: String,
     pub model_error: String,
@@ -130,6 +135,7 @@ impl SettingsView {
         on!(on_model_down, |i| Ev::ModelMove(i.max(0) as usize, 1));
         on!(on_model_remove, |i| Ev::ModelRemove(i.max(0) as usize));
         on!(on_model_add, |t| Ev::ModelAdd(t.to_string()));
+        on!(on_provider_picked, |i| Ev::Provider(i.max(0) as usize));
         on!(on_thinking_picked, |i| Ev::Thinking(i.max(0) as usize));
         on!(on_keys_edited, |t| Ev::Keys(t.to_string()));
         on!(on_browse, | | Ev::Browse);
@@ -260,7 +266,8 @@ impl SettingsView {
 
     /// The keys file the user picked.
     pub fn set_keys_path(&mut self, path: &str) {
-        self.push(vec![Edit::str("engine", "keys_file", path)]);
+        let table = self.table();
+        self.push(vec![Edit::str(table, "keys_file", path)]);
     }
 
     /// Takes the changes that have been quiet for the debounce time (all of them when `force`).
@@ -272,6 +279,32 @@ impl SettingsView {
             }
             _ => vec![],
         }
+    }
+
+    fn gemini(&self) -> bool {
+        self.cfg.engine.provider == "gemini"
+    }
+
+    /// The config table of the chosen provider.
+    fn table(&self) -> &'static str {
+        if self.gemini() { "gemini" } else { "groq" }
+    }
+
+    fn chain(&self) -> &Vec<String> {
+        if self.gemini() { &self.cfg.gemini.models } else { &self.cfg.groq.models }
+    }
+
+    fn keys_file(&self) -> &str {
+        if self.gemini() { &self.cfg.gemini.keys_file } else { &self.cfg.groq.keys_file }
+    }
+
+    /// The levels of the picker below the models, and the key they are stored in.
+    fn levels(&self) -> (&'static [&'static str], &'static str) {
+        if self.gemini() { (&GEMINI_LEVELS, "thinking_level") } else { (&GROQ_LEVELS, "reasoning_effort") }
+    }
+
+    fn level(&self) -> &str {
+        if self.gemini() { &self.cfg.gemini.thinking_level } else { &self.cfg.groq.reasoning_effort }
     }
 
     fn push(&mut self, edits: Vec<Edit>) {
@@ -313,38 +346,48 @@ impl SettingsView {
                     }
                 }
                 Ev::ModelMove(i, d) => {
-                    let mut m = self.cfg.engine.models.clone();
+                    let mut m = self.chain().clone();
                     let j = i as i32 + d;
                     if i < m.len() && j >= 0 && (j as usize) < m.len() {
                         m.swap(i, j as usize);
-                        self.push(vec![Edit::list("engine", "models", m)]);
+                        self.push(vec![Edit::list(self.table(), "models", m)]);
                     }
                 }
                 Ev::ModelRemove(i) => {
-                    let mut m = self.cfg.engine.models.clone();
+                    let mut m = self.chain().clone();
                     if i < m.len() && m.len() > 1 {
                         m.remove(i);
-                        self.push(vec![Edit::list("engine", "models", m)]);
+                        self.push(vec![Edit::list(self.table(), "models", m)]);
                     } else if m.len() <= 1 {
                         self.ui.set_model_err("At least one model is needed.".into());
                     }
                 }
                 Ev::ModelAdd(text) => {
-                    let mut m = self.cfg.engine.models.clone();
+                    let mut m = self.chain().clone();
                     match model_problem(&text, &m) {
                         Some(p) => self.ui.set_model_err(p.into()),
                         None => {
                             m.push(text.trim().to_string());
                             self.ui.set_model_err("".into());
                             self.ui.invoke_clear_text_focus();
-                            self.push(vec![Edit::list("engine", "models", m)]);
+                            self.push(vec![Edit::list(self.table(), "models", m)]);
                         }
                     }
                 }
-                Ev::Thinking(i) => self.push(vec![Edit::str("engine", "thinking_level", THINKING[i.min(3)])]),
+                Ev::Provider(i) => {
+                    let name = PROVIDERS[i.min(1)];
+                    if self.cfg.engine.provider != name {
+                        self.ui.set_model_err("".into());
+                        self.push(vec![Edit::str("engine", "provider", name)]);
+                    }
+                }
+                Ev::Thinking(i) => {
+                    let (levels, key) = self.levels();
+                    self.push(vec![Edit::str(self.table(), key, levels[i.min(levels.len() - 1)])]);
+                }
                 Ev::Keys(t) => {
-                    if t != self.cfg.engine.keys_file {
-                        self.push(vec![Edit::str("engine", "keys_file", t)]);
+                    if t != self.keys_file() {
+                        self.push(vec![Edit::str(self.table(), "keys_file", t)]);
                     }
                 }
                 Ev::Browse => actions.push(Action::Browse),
@@ -397,10 +440,11 @@ impl SettingsView {
                 .map(|c| Lang { code: c.as_str().into(), name: language_name(c).into(), selected: *c == l.target })
                 .collect::<Vec<_>>(),
         );
-        self.models.set_vec(self.cfg.engine.models.iter().map(|m| SharedString::from(m.as_str())).collect::<Vec<_>>());
-        self.ui.set_thinking(THINKING.iter().position(|t| *t == self.cfg.engine.thinking_level).unwrap_or(0) as i32);
-        if self.ui.get_keys_path() != self.cfg.engine.keys_file.as_str() {
-            self.ui.set_keys_path(self.cfg.engine.keys_file.as_str().into());
+        self.ui.set_provider(i32::from(self.gemini()));
+        self.models.set_vec(self.chain().iter().map(|m| SharedString::from(m.as_str())).collect::<Vec<_>>());
+        self.ui.set_thinking(self.levels().0.iter().position(|t| *t == self.level()).unwrap_or(0) as i32);
+        if self.ui.get_keys_path() != self.keys_file() {
+            self.ui.set_keys_path(self.keys_file().into());
         }
         self.win.request_redraw();
     }
@@ -460,8 +504,10 @@ impl SettingsView {
                 }
                 add("models.input", w(&u.get_w_model_input()));
                 add("models.add", w(&u.get_w_model_add()));
-                for (i, t) in THINKING.iter().enumerate() {
-                    add(&format!("thinking.{t}"), w(&[u.get_w_t0(), u.get_w_t1(), u.get_w_t2(), u.get_w_t3()][i]));
+                add("provider.groq", w(&u.get_w_p0()));
+                add("provider.gemini", w(&u.get_w_p1()));
+                for (i, t) in self.levels().0.iter().enumerate() {
+                    add(&format!("level.{t}"), w(&[u.get_w_t0(), u.get_w_t1(), u.get_w_t2(), u.get_w_t3()][i]));
                 }
                 add("keys.field", w(&u.get_w_keys_field()));
                 add("keys.browse", w(&u.get_w_keys_browse()));
@@ -478,9 +524,10 @@ impl SettingsView {
             problems: self.problems.clone(),
             values: SLIDERS.iter().map(|s| (s.id, s.display(&self.cfg))).collect(),
             target: self.cfg.language.target.clone(),
-            models: self.cfg.engine.models.clone(),
-            thinking: self.cfg.engine.thinking_level.clone(),
-            keys_path: self.cfg.engine.keys_file.clone(),
+            models: self.chain().clone(),
+            provider: self.cfg.engine.provider.clone(),
+            thinking: self.level().to_string(),
+            keys_path: self.keys_file().to_string(),
             model_error: u.get_model_err().to_string(),
             unsaved: !self.pending.is_empty(),
             widgets,

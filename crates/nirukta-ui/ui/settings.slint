@@ -343,6 +343,7 @@ export component SettingsScene inherits Window {
     // engine
     in property <[string]> models;
     in-out property <string> model-err;
+    in property <int> provider: 0;
     in property <int> thinking: 0;
     in-out property <string> keys-path;
 
@@ -357,6 +358,7 @@ export component SettingsScene inherits Window {
     callback model-down(int);
     callback model-remove(int);
     callback model-add(string);
+    callback provider-picked(int);
     callback thinking-picked(int);
     callback keys-edited(string);
     callback browse();
@@ -394,6 +396,8 @@ export component SettingsScene inherits Window {
     out property <Widget> w-models-list: { x: models-list.absolute-position.x, y: models-list.absolute-position.y, w: models-list.width, h: models-list.height };
     out property <Widget> w-model-input: { x: model-input.absolute-position.x, y: model-input.absolute-position.y, w: model-input.width, h: model-input.height };
     out property <Widget> w-model-add: { x: model-add-btn.absolute-position.x, y: model-add-btn.absolute-position.y, w: model-add-btn.width, h: model-add-btn.height };
+    out property <Widget> w-p0: { x: p0.absolute-position.x, y: p0.absolute-position.y, w: p0.width, h: p0.height };
+    out property <Widget> w-p1: { x: p1.absolute-position.x, y: p1.absolute-position.y, w: p1.width, h: p1.height };
     out property <Widget> w-t0: { x: t0.absolute-position.x, y: t0.absolute-position.y, w: t0.width, h: t0.height };
     out property <Widget> w-t1: { x: t1.absolute-position.x, y: t1.absolute-position.y, w: t1.width, h: t1.height };
     out property <Widget> w-t2: { x: t2.absolute-position.x, y: t2.absolute-position.y, w: t2.width, h: t2.height };
@@ -536,66 +540,74 @@ export component SettingsScene inherits Window {
             x: 28px;
             y: 64px;
             width: 580px;
-            Text { x: 0px; y: 0px; height: 20px; text: "Models"; color: Pal.text; vertical-alignment: center; }
-            models-list := Rectangle {
-                x: 0px;
-                y: 28px;
-                width: 580px;
-                height: max(32px, root.models.length * 34px);
-                for m[i] in root.models: Rectangle {
-                    y: i * 34px;
-                    height: 32px;
-                    border-radius: 7px;
-                    background: #161616;
-                    Text { x: 12px; width: 20px; text: "\{i + 1}"; color: Pal.faint; vertical-alignment: center; }
-                    Text { x: 36px; width: parent.width - 36px - 100px; text: m; color: Pal.text; vertical-alignment: center; overflow: elide; }
-                    IconBtn { x: parent.width - 94px; y: 3px; path: "M3 10 L8 5 L13 10"; clicked => { root.model-up(i); } }
-                    IconBtn { x: parent.width - 64px; y: 3px; path: "M3 6 L8 11 L13 6"; clicked => { root.model-down(i); } }
-                    IconBtn { x: parent.width - 34px; y: 3px; path: "M4 4 L12 12 M12 4 L4 12"; clicked => { root.model-remove(i); } }
+            Text { x: 0px; y: 0px; height: 30px; text: "Provider"; color: Pal.text; vertical-alignment: center; }
+            p0 := Btn { x: 164px; y: 0px; width: 70px; label: "Groq"; on: root.provider == 0; clicked => { root.provider-picked(0); } }
+            p1 := Btn { x: 240px; y: 0px; width: 80px; label: "Gemini"; on: root.provider == 1; clicked => { root.provider-picked(1); } }
+
+            Rectangle {
+                y: 52px;
+                width: parent.width;
+                Text { x: 0px; y: 0px; height: 20px; text: "Models"; color: Pal.text; vertical-alignment: center; }
+                models-list := Rectangle {
+                    x: 0px;
+                    y: 28px;
+                    width: 580px;
+                    height: max(32px, root.models.length * 34px);
+                    for m[i] in root.models: Rectangle {
+                        y: i * 34px;
+                        height: 32px;
+                        border-radius: 7px;
+                        background: #161616;
+                        Text { x: 12px; width: 20px; text: "\{i + 1}"; color: Pal.faint; vertical-alignment: center; }
+                        Text { x: 36px; width: parent.width - 36px - 100px; text: m; color: Pal.text; vertical-alignment: center; overflow: elide; }
+                        IconBtn { x: parent.width - 94px; y: 3px; path: "M3 10 L8 5 L13 10"; clicked => { root.model-up(i); } }
+                        IconBtn { x: parent.width - 64px; y: 3px; path: "M3 6 L8 11 L13 6"; clicked => { root.model-down(i); } }
+                        IconBtn { x: parent.width - 34px; y: 3px; path: "M4 4 L12 12 M12 4 L4 12"; clicked => { root.model-remove(i); } }
+                    }
                 }
-            }
-            model-input := TextField {
-                x: 0px;
-                y: 28px + max(32px, root.models.length * 34px) + 6px;
-                width: 440px;
-                placeholder: "Add a model, e.g. gemini-3-flash-preview";
-                edited => { root.model-err = ""; }
-                accepted => { root.model-add(self.text); }
-            }
-            model-add-btn := Btn {
-                x: 450px;
-                y: model-input.y;
-                width: 70px;
-                label: "Add";
-                disabled: model-input.text == "";
-                clicked => { root.model-add(model-input.text); }
-            }
-            if root.model-err != "": Text {
-                x: 0px;
-                y: model-input.y + 34px;
-                text: root.model-err;
-                color: Pal.red;
-                font-size: 11px;
-            }
+                model-input := TextField {
+                    x: 0px;
+                    y: 28px + max(32px, root.models.length * 34px) + 6px;
+                    width: 440px;
+                    placeholder: root.provider == 0 ? "Add a model, e.g. openai/gpt-oss-120b" : "Add a model, e.g. gemini-3-flash-preview";
+                    edited => { root.model-err = ""; }
+                    accepted => { root.model-add(self.text); }
+                }
+                model-add-btn := Btn {
+                    x: 450px;
+                    y: model-input.y;
+                    width: 70px;
+                    label: "Add";
+                    disabled: model-input.text == "";
+                    clicked => { root.model-add(model-input.text); }
+                }
+                if root.model-err != "": Text {
+                    x: 0px;
+                    y: model-input.y + 34px;
+                    text: root.model-err;
+                    color: Pal.red;
+                    font-size: 11px;
+                }
 
-            Text { x: 0px; y: model-input.y + 58px; height: 30px; text: "Thinking"; color: Pal.text; vertical-alignment: center; }
-            t0 := Btn { x: 164px; y: model-input.y + 58px; width: 70px; label: "minimal"; on: root.thinking == 0; clicked => { root.thinking-picked(0); } }
-            t1 := Btn { x: 240px; y: model-input.y + 58px; width: 56px; label: "low"; on: root.thinking == 1; clicked => { root.thinking-picked(1); } }
-            t2 := Btn { x: 302px; y: model-input.y + 58px; width: 70px; label: "medium"; on: root.thinking == 2; clicked => { root.thinking-picked(2); } }
-            t3 := Btn { x: 378px; y: model-input.y + 58px; width: 56px; label: "high"; on: root.thinking == 3; clicked => { root.thinking-picked(3); } }
+                Text { x: 0px; y: model-input.y + 58px; height: 30px; text: root.provider == 0 ? "Reasoning" : "Thinking"; color: Pal.text; vertical-alignment: center; }
+                t0 := Btn { x: 164px; y: model-input.y + 58px; width: 70px; label: root.provider == 0 ? "low" : "minimal"; on: root.thinking == 0; clicked => { root.thinking-picked(0); } }
+                t1 := Btn { x: 240px; y: model-input.y + 58px; width: 70px; label: root.provider == 0 ? "medium" : "low"; on: root.thinking == 1; clicked => { root.thinking-picked(1); } }
+                t2 := Btn { x: 316px; y: model-input.y + 58px; width: 70px; label: root.provider == 0 ? "high" : "medium"; on: root.thinking == 2; clicked => { root.thinking-picked(2); } }
+                t3 := Btn { x: 392px; y: model-input.y + 58px; width: 56px; label: "high"; visible: root.provider == 1; on: root.thinking == 3; clicked => { root.thinking-picked(3); } }
 
-            Text { x: 0px; y: model-input.y + 102px; height: 30px; text: "Keys file"; color: Pal.text; vertical-alignment: center; }
-            keys-field := TextField {
-                x: 164px;
-                y: model-input.y + 102px;
-                width: 290px;
-                placeholder: "Not set";
-                text <=> root.keys-path;
-                edited(t) => { root.keys-edited(t); }
+                Text { x: 0px; y: model-input.y + 102px; height: 30px; text: "Keys file"; color: Pal.text; vertical-alignment: center; }
+                keys-field := TextField {
+                    x: 164px;
+                    y: model-input.y + 102px;
+                    width: 290px;
+                    placeholder: "Not set";
+                    text <=> root.keys-path;
+                    edited(t) => { root.keys-edited(t); }
+                }
+                keys-browse := Btn { x: 464px; y: model-input.y + 102px; width: 90px; label: "Browse\u{2026}"; clicked => { root.browse(); } }
+
+                s8 := RangeRow { y: model-input.y + 144px; width: 580px; label: root.ranges[8].label; min: root.ranges[8].min; lo: root.ranges[8].lo; hi: root.ranges[8].hi; max: root.ranges[8].max; step: root.ranges[8].step; unit: root.ranges[8].unit; value: root.ranges[8].value; edited(v) => { root.range-edited(8, v); } }
             }
-            keys-browse := Btn { x: 464px; y: model-input.y + 102px; width: 90px; label: "Browse\u{2026}"; clicked => { root.browse(); } }
-
-            s8 := RangeRow { y: model-input.y + 144px; width: 580px; label: root.ranges[8].label; min: root.ranges[8].min; lo: root.ranges[8].lo; hi: root.ranges[8].hi; max: root.ranges[8].max; step: root.ranges[8].step; unit: root.ranges[8].unit; value: root.ranges[8].value; edited(v) => { root.range-edited(8, v); } }
         }
 
         // reset (every page)

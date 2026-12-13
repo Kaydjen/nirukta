@@ -175,9 +175,16 @@ pub fn reset_edits(page: Page) -> Vec<Edit> {
         Page::Motion => vec![slider_edit("reveal"), slider_edit("hide"), slider_edit("anim"), slider_edit("autohide")],
         Page::Language => vec![Edit::str("language", "target", d.language.target.clone())],
         Page::Engine => vec![
-            Edit::list("engine", "models", d.engine.models.clone()),
-            Edit::str("engine", "thinking_level", d.engine.thinking_level.clone()),
-            Edit::str("engine", "keys_file", d.engine.keys_file.clone()),
+            Edit::str("engine", "provider", d.engine.provider.clone()),
+            Edit::str("groq", "endpoint", d.groq.endpoint.clone()),
+            Edit::str("groq", "keys_file", d.groq.keys_file.clone()),
+            Edit::list("groq", "models", d.groq.models.clone()),
+            Edit::list("groq", "vision_models", d.groq.vision_models.clone()),
+            Edit::str("groq", "reasoning_effort", d.groq.reasoning_effort.clone()),
+            Edit::str("gemini", "endpoint", d.gemini.endpoint.clone()),
+            Edit::str("gemini", "keys_file", d.gemini.keys_file.clone()),
+            Edit::list("gemini", "models", d.gemini.models.clone()),
+            Edit::str("gemini", "thinking_level", d.gemini.thinking_level.clone()),
             slider_edit("timeout"),
         ],
     }
@@ -205,9 +212,30 @@ fn to_value(v: &EditValue) -> Value {
     }
 }
 
+/// The Gemini keys of the old flat layout move from `[engine]` into a new `[gemini]` table,
+/// so that writing one key of `[gemini]` does not hide the others.
+fn move_flat_gemini_keys(doc: &mut DocumentMut) {
+    if doc.contains_key("gemini") {
+        return;
+    }
+    let Some(engine) = doc.get_mut("engine").and_then(Item::as_table_mut) else { return };
+    let mut gemini = Table::new();
+    for key in ["endpoint", "keys_file", "models", "thinking_level"] {
+        if let Some(item) = engine.remove(key) {
+            gemini.insert(key, item);
+        }
+    }
+    if !gemini.is_empty() {
+        doc.insert("gemini", Item::Table(gemini));
+    }
+}
+
 /// Sets the edits in `text` (comments, order and unknown keys stay) and returns the new text.
 pub fn edit_text(text: &str, edits: &[Edit]) -> Result<String, String> {
     let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+    if edits.iter().any(|e| e.table == "gemini") {
+        move_flat_gemini_keys(&mut doc);
+    }
     for e in edits {
         let table = match doc.entry(&e.table).or_insert_with(|| Item::Table(Table::new())) {
             Item::Table(t) => t,
@@ -280,12 +308,12 @@ mod tests {
 
     #[test]
     fn edits_keep_comments_and_unknown_keys() {
-        let text = "# mine\n[popup]\nopacity = 0.68  # glass\nfuture = 1\n[engine]\nmodels = [\"a\"]  # chain\n";
+        let text = "# mine\n[popup]\nopacity = 0.68  # glass\nfuture = 1\n[groq]\nmodels = [\"a\"]  # chain\n";
         let out = edit_text(
             text,
             &[
                 SLIDERS[0].edit(40.0),
-                Edit::list("engine", "models", vec!["b".into(), "c".into()]),
+                Edit::list("groq", "models", vec!["b".into(), "c".into()]),
                 Edit::bool("popup", "bars_always_visible", true),
                 Edit::int("popup", "max_width", 300),
             ],
@@ -298,7 +326,7 @@ mod tests {
         assert!(out.contains("bars_always_visible = true"), "{out}");
         let cfg = Config::parse(&out).unwrap();
         assert_eq!(cfg.popup.max_width, 300);
-        assert_eq!(cfg.engine.models, ["b", "c"]);
+        assert_eq!(cfg.groq.models, ["b", "c"]);
     }
 
     #[test]
@@ -328,7 +356,9 @@ mod tests {
             Edit::int("popup", "max_width", 300),
             Edit::int("popup", "anim_ms", 5),
             Edit::str("hotkeys", "translate", "Ctrl+Alt+Shift+6"),
-            Edit::list("engine", "models", vec!["x".into()]),
+            Edit::list("groq", "models", vec!["x".into()]),
+            Edit::str("engine", "provider", "gemini"),
+            Edit::str("gemini", "thinking_level", "high"),
         ];
         let mut text = edit_text(DEFAULT_CONFIG_TOML, &junk).unwrap();
         assert_ne!(Config::parse(&text).unwrap(), Config::default());
@@ -365,5 +395,47 @@ mod tests {
         assert!(combo_problem(Mode::Translate, &region, &cur).unwrap().contains("Region"));
         assert!(combo_problem(Mode::Region, &region, &cur).is_none());
         assert!(model_problem("a", &["a".into()]).is_some());
+    }
+
+    #[test]
+    fn provider_switch_and_groq_models_edit() {
+        let text = edit_text(
+            DEFAULT_CONFIG_TOML,
+            &[Edit::str("engine", "provider", "gemini"), Edit::list("groq", "models", vec!["m1".into(), "m2".into()])],
+        )
+        .unwrap();
+        assert!(text.contains("provider = \"gemini\"          # groq | gemini"), "{text}");
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(cfg.engine.provider, "gemini");
+        assert_eq!(cfg.groq.models, ["m1", "m2"]);
+        assert_eq!(cfg.engine_config().api, "gemini");
+        assert_eq!(cfg.gemini, Config::default().gemini);
+    }
+
+    const OLD_FILE: &str = "# mine\n[engine]\nendpoint = \"http://localhost:9\"  # local\nkeys_file = 'k.json'\nmodels = [\"gx\"]\nthinking_level = \"low\"\ntimeout_s = 12\n";
+
+    #[test]
+    fn editing_groq_on_an_old_flat_file_keeps_the_gemini_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, OLD_FILE).unwrap();
+        apply_edits(&path, &[Edit::str("groq", "keys_file", "gsk.json")]).unwrap();
+        let cfg = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.groq.keys_file, "gsk.json");
+        assert_eq!((cfg.gemini.endpoint.as_str(), cfg.gemini.keys_file.as_str()), ("http://localhost:9", "k.json"));
+        assert_eq!((cfg.gemini.models.clone(), cfg.gemini.thinking_level.as_str()), (vec!["gx".to_string()], "low"));
+        assert_eq!(cfg.engine.timeout_s, 12);
+    }
+
+    #[test]
+    fn editing_gemini_on_an_old_flat_file_moves_the_old_keys() {
+        let out = edit_text(OLD_FILE, &[Edit::str("gemini", "thinking_level", "high")]).unwrap();
+        assert!(out.starts_with("# mine\n"), "{out}");
+        assert!(out.contains("endpoint = \"http://localhost:9\"  # local"), "{out}");
+        let cfg = Config::parse(&out).unwrap();
+        assert_eq!(cfg.gemini.thinking_level, "high");
+        assert_eq!((cfg.gemini.endpoint.as_str(), cfg.gemini.keys_file.as_str()), ("http://localhost:9", "k.json"));
+        assert_eq!(cfg.gemini.models, ["gx"]);
+        assert_eq!(cfg.engine.timeout_s, 12);
     }
 }

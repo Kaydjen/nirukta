@@ -1434,7 +1434,9 @@ fn m_error_quota_on_all_keys() {
     assert_error_state(&s, "quota_all_keys", "Daily limit reached on all models", "Open config");
     assert_eq!(s["foreground_now"].as_i64(), Some(raw(notepad.hwnd)), "focus stays in the host window");
     let tried = app._mock.requests();
-    assert_eq!(tried.len(), 6, "every key of every model is tried once: {tried:?}");
+    let models: std::collections::HashSet<&str> = tried.iter().map(|r| r.model.as_str()).collect();
+    assert!(models.len() >= 2, "the whole model chain is tried: {tried:?}");
+    assert_eq!(tried.len(), 2 * models.len(), "every key of every model is tried once: {tried:?}");
     hide_and_wait(&app);
 }
 

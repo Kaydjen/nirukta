@@ -2099,9 +2099,11 @@ fn zz_live_gemini() {
     let _ = std::fs::create_dir_all(&shots);
     preflight();
 
+    // `NIRUKTA_LIVE_PROVIDER` = groq | gemini (default gemini).
+    let provider = std::env::var("NIRUKTA_LIVE_PROVIDER").unwrap_or_else(|_| "gemini".into());
     let app = App::start(None);
     let live = format!(
-        "[hotkeys]\ntranslate = \"{}\"\nregion = \"{}\"\nproofread = \"{}\"\n\n[engine]\nprovider = \"gemini\"\n\n[gemini]\nkeys_file = '{}'\n\n[log]\nlevel = \"debug\"\n",
+        "[hotkeys]\ntranslate = \"{}\"\nregion = \"{}\"\nproofread = \"{}\"\n\n[engine]\nprovider = \"{provider}\"\n\n[{provider}]\nkeys_file = '{}'\n\n[log]\nlevel = \"debug\"\n",
         DEFAULT_KEYS[0],
         DEFAULT_KEYS[1],
         DEFAULT_KEYS[2],

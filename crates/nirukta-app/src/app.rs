@@ -12,7 +12,7 @@ use nirukta_core::platform::{CancelToken, Rect, ScreenSnapshot, TranslationEngin
 use nirukta_core::{
     AnswerEvent, Config, ConfigStore, ErrorKind, Event, Input, Mode, Phase, Request, Section, Turn, answer_plain_text,
 };
-use nirukta_engine_gemini::{GeminiEngine, default_usage_path};
+use nirukta_engine::{Engine, default_usage_path};
 use nirukta_platform_win::{
     Clipboard, HotkeyStatus, Ui, WinRegionCapturer, WinSelectionReader, WinSnapshot, foreground_window, paste_back,
 };
@@ -125,7 +125,7 @@ const MIN_REGION_PX: u32 = 8;
 #[derive(Default)]
 struct EngineSlot {
     cfg: Option<EngineConfig>,
-    engine: Option<Arc<GeminiEngine>>,
+    engine: Option<Arc<Engine>>,
     error: Option<String>,
 }
 
@@ -313,14 +313,14 @@ impl Shared {
     }
 
     /// The engine for `cfg`, rebuilt when the engine settings changed.
-    fn ensure_engine(&self, cfg: &EngineConfig) -> Result<Arc<GeminiEngine>, String> {
+    fn ensure_engine(&self, cfg: &EngineConfig) -> Result<Arc<Engine>, String> {
         let mut slot = lock(&self.engine);
         if slot.cfg.as_ref() == Some(cfg) {
             return slot.engine.clone().ok_or_else(|| slot.error.clone().unwrap_or_default());
         }
         let usage = self.usage_path.clone().or_else(default_usage_path);
         slot.cfg = Some(cfg.clone());
-        match GeminiEngine::new(cfg, usage) {
+        match Engine::new(cfg, usage) {
             Ok(engine) => {
                 tracing::info!(keys = engine.key_count(), endpoint = %cfg.endpoint, "engine ready");
                 let engine = Arc::new(engine);
@@ -542,7 +542,7 @@ impl Shared {
     /// `turn` is the thread entry the answer belongs to.
     async fn stream_answer(
         self: &Arc<Self>,
-        engine: Arc<GeminiEngine>,
+        engine: Arc<Engine>,
         request: Request,
         generation: u64,
         token: CancelToken,

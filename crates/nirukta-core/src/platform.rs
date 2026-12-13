@@ -1,5 +1,5 @@
 //! Platform and engine contracts. Definitions only: Windows implementations
-//! live in `nirukta-platform-win`, the Gemini engine in `nirukta-engine-gemini`;
+//! live in `nirukta-platform-win`, the Gemini engine in `nirukta-engine`;
 //! a Linux port implements the same traits.
 
 use std::sync::Arc;

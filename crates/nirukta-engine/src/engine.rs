@@ -66,7 +66,7 @@ struct State {
     usage: UsageStore,
 }
 
-pub struct GeminiEngine {
+pub struct Engine {
     client: reqwest::Client,
     endpoint: String,
     models: Vec<String>,
@@ -120,7 +120,7 @@ impl Output<'_> {
     }
 }
 
-impl GeminiEngine {
+impl Engine {
     /// Builds the engine: reads the keys file and the persisted usage.
     /// `usage_path` is where counters are kept (`None` = in memory only).
     pub fn new(cfg: &EngineConfig, usage_path: Option<PathBuf>) -> Result<Self, EngineError> {
@@ -352,7 +352,7 @@ async fn sleep_unless_cancelled(d: Duration, cancel: &CancelToken) -> bool {
     }
 }
 
-impl TranslationEngine for GeminiEngine {
+impl TranslationEngine for Engine {
     async fn stream(&self, request: Request, sink: Sender<AnswerEvent>, cancel: CancelToken) {
         self.cut.store(false, Ordering::Release);
         let kind = PromptKind::of(&request);

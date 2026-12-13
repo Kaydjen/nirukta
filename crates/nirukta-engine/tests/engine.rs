@@ -7,7 +7,7 @@ use std::time::Duration;
 use nirukta_core::config::EngineConfig;
 use nirukta_core::platform::{CancelToken, TranslationEngine};
 use nirukta_core::{AnswerEvent, ErrorKind, Input, Mode, Request, Turn};
-use nirukta_engine_gemini::{GeminiEngine, key_id};
+use nirukta_engine::{Engine, key_id};
 use nirukta_mock::{Action, MockServer, RequestRecord, Rule, Script};
 use sha2::{Digest, Sha256};
 
@@ -15,7 +15,7 @@ struct Fixture {
     mock: MockServer,
     dir: tempfile::TempDir,
     cfg: EngineConfig,
-    engine: GeminiEngine,
+    engine: Engine,
 }
 
 impl Fixture {
@@ -24,8 +24,8 @@ impl Fixture {
     }
 
     /// A second engine on the same usage file (a restart).
-    fn restart(&self) -> GeminiEngine {
-        GeminiEngine::new(&self.cfg, Some(self.usage_path())).unwrap().with_backoff_cap(Duration::from_millis(50))
+    fn restart(&self) -> Engine {
+        Engine::new(&self.cfg, Some(self.usage_path())).unwrap().with_backoff_cap(Duration::from_millis(50))
     }
 }
 
@@ -42,7 +42,7 @@ async fn setup(keys: &[&str], models: &[&str], rules: Vec<Rule>) -> Fixture {
         timeout_s: 5,
         ..EngineConfig::default()
     };
-    let engine = GeminiEngine::new(&cfg, Some(dir.path().join("usage.json")))
+    let engine = Engine::new(&cfg, Some(dir.path().join("usage.json")))
         .unwrap()
         .with_backoff_cap(Duration::from_millis(50));
     Fixture { mock, dir, cfg, engine }
@@ -56,7 +56,7 @@ fn text_req(mode: Mode, text: &str) -> Request {
     Request { mode, input: Input::Text(text.into()), target_lang: "ru".into(), thread: vec![] }
 }
 
-async fn ask(engine: &GeminiEngine, req: Request) -> Vec<AnswerEvent> {
+async fn ask(engine: &Engine, req: Request) -> Vec<AnswerEvent> {
     let (tx, rx) = channel();
     engine.stream(req, tx, CancelToken::default()).await;
     rx.try_iter().collect()
@@ -301,7 +301,7 @@ async fn live_translate_smoke() {
         models: vec!["gemini-3-flash-preview".into()],
         ..EngineConfig::default()
     };
-    let engine = GeminiEngine::new(&cfg, None).unwrap();
+    let engine = Engine::new(&cfg, None).unwrap();
     let ev = ask(&engine, text_req(Mode::Translate, "The early bird catches the worm.")).await;
     assert_eq!(ev.last(), Some(&AnswerEvent::Done), "{ev:?}");
     assert!(sections(&ev).iter().any(|(n, t)| n == "translation" && !t.trim().is_empty()));

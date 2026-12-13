@@ -2740,7 +2740,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "nirukta-core",
- "nirukta-engine-gemini",
+ "nirukta-engine",
  "nirukta-mock",
  "nirukta-platform-win",
  "serde",
@@ -2769,7 +2769,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nirukta-engine-gemini"
+name = "nirukta-engine"
 version = "0.1.0"
 dependencies = [
  "base64",

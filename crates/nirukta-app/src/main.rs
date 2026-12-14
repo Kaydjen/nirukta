@@ -1,6 +1,9 @@
 //! nirukta: tray translator. `nirukta` runs the app; `nirukta <command>` sends a
 //! command to the running instance.
 
+// No console window for the tray app; commands borrow the terminal's console.
+#![windows_subsystem = "windows"]
+
 mod app;
 mod ipc;
 
@@ -60,6 +63,7 @@ fn main() -> ExitCode {
     let cli = match parse_args() {
         Ok(cli) => cli,
         Err(e) => {
+            nirukta_platform_win::attach_parent_console();
             eprintln!("{e}\n{USAGE}");
             return ExitCode::from(2);
         }
@@ -86,6 +90,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let pipe = ipc::pipe_name(cli.config.as_deref());
 
     if let Some(command) = cli.command {
+        nirukta_platform_win::attach_parent_console();
         let mut request = json!({ "cmd": command });
         match (command.as_str(), cli.arg) {
             ("shot", Some(path)) => request["path"] = json!(path),

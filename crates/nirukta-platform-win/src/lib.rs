@@ -61,6 +61,20 @@ pub fn open_path(path: &std::path::Path) {
     }
 }
 
+/// The app is built without a console window. When it runs as a command line tool
+/// from a terminal and its output is not redirected, it borrows the terminal's
+/// console so that replies and errors are printed there.
+pub fn attach_parent_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    // SAFETY: plain Win32 calls without pointers; a failure leaves output discarded as before.
+    unsafe {
+        let missing = |id| GetStdHandle(id).map_or(true, |h| h.is_invalid() || h.0.is_null());
+        if missing(STD_OUTPUT_HANDLE) && missing(STD_ERROR_HANDLE) {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// CPU time used by this process so far (milliseconds, kernel + user) and its private memory (MB).
 pub fn process_stats() -> (f64, f64) {
     use windows::Win32::Foundation::FILETIME;
